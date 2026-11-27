@@ -22,6 +22,7 @@ wireless webcam.
 |-------------|------|
 | `android/`  | Kotlin app: CameraX capture → MJPEG HTTP server on the phone (port 47777) |
 | `desktop/`  | Rust/egui app: connects to the phone, previews the stream, feeds a v4l2loopback `/dev/videoN` device |
+| `mcp/`      | MCP server: snapshots with a coordinate grid, focus (tap or distance), zoom, HDR |
 | `tools/`    | `mock_phone.py` — phone simulator for testing the desktop app without a phone |
 | `PROTOCOL.md` | wire protocol both sides implement |
 

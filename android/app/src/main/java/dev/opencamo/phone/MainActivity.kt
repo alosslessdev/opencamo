@@ -10,11 +10,17 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.util.Size
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,13 +30,14 @@ import dev.opencamo.phone.camera.CameraDescriptor
 import dev.opencamo.phone.camera.CameraRepository
 import dev.opencamo.phone.camera.StreamController
 import dev.opencamo.phone.server.OpencamoServer
+import dev.opencamo.phone.ui.AspectFrameLayout
+import dev.opencamo.phone.ui.FocusRingView
 import java.io.IOException
 import java.util.concurrent.Executors
 
 /**
- * Single activity: shows the device address and port, lets the user pick camera/resolution/fps,
- * starts and stops the HTTP server, and shows live status (clients connected, delivered FPS,
- * active stream configuration).
+ * Single activity: live preview with tap-to-focus, camera/resolution/fps pickers, start/stop for the
+ * HTTP server, and live status (clients, delivered fps, measured fps, active configuration).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +47,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fpsSpinner: Spinner
     private lateinit var toggleButton: Button
     private lateinit var statusText: TextView
+    private lateinit var previewContainer: AspectFrameLayout
+    private lateinit var previewView: SurfaceView
+    private lateinit var focusRing: FocusRingView
+    private lateinit var focusSeek: SeekBar
+    private lateinit var focusDistanceText: TextView
+    private lateinit var autoFocusButton: Button
 
     private val repository by lazy { CameraRepository(this) }
     private val enumerationExecutor =
@@ -47,12 +60,17 @@ class MainActivity : AppCompatActivity() {
     private val uiHandler = Handler(Looper.getMainLooper())
 
     private var cameras: List<CameraDescriptor> = emptyList()
+    private var resolutions: List<ResolutionChoice> = emptyList()
     private var server: OpencamoServer? = null
-    private var streamController: StreamController? = null
+    private var controller: StreamController? = null
 
     private var lastDelivered = 0L
     private var lastTickAt = 0L
     private var shownFps = 0
+
+    private data class ResolutionChoice(val size: Size, val jpegOnly: Boolean) {
+        val label: String get() = "${size.width} x ${size.height}" + if (jpegOnly) " (JPEG)" else ""
+    }
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -89,6 +107,12 @@ class MainActivity : AppCompatActivity() {
         fpsSpinner = findViewById(R.id.spinner_fps)
         toggleButton = findViewById(R.id.button_toggle)
         statusText = findViewById(R.id.text_status)
+        previewContainer = findViewById(R.id.preview_container)
+        previewView = findViewById(R.id.preview_view)
+        focusRing = findViewById(R.id.focus_ring)
+        focusSeek = findViewById(R.id.seek_focus)
+        focusDistanceText = findViewById(R.id.text_focus_distance)
+        autoFocusButton = findViewById(R.id.button_autofocus)
 
         addressText.text = serverAddress()
         toggleButton.setOnClickListener { onToggleClicked() }
@@ -104,6 +128,68 @@ class MainActivity : AppCompatActivity() {
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
+
+        previewView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                controller?.attachPreview(holder.surface)
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                controller?.attachPreview(null)
+            }
+        })
+
+        previewContainer.setOnTouchListener { view, event ->
+            // Claim the gesture on DOWN, otherwise the ScrollView swallows it and UP never arrives.
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> true
+                MotionEvent.ACTION_UP -> {
+                    val active = controller
+                    val camera = active?.activeCamera()
+                    if (active == null || camera == null) {
+                        statusText.setText(R.string.start_to_focus)
+                        return@setOnTouchListener true
+                    }
+                    val nx = (event.x / view.width).coerceIn(0f, 1f).toDouble()
+                    val ny = (event.y / view.height).coerceIn(0f, 1f).toDouble()
+                    active.focusAt(nx, ny)
+                    focusRing.show(event.x, event.y)
+                    focusSeek.progress = 0
+                    focusDistanceText.setText(R.string.focus_distance_auto)
+                    statusText.text = buildString {
+                        append("Focus/AE at ${"%.0f".format(nx * 100)}%, ${"%.0f".format(ny * 100)}%")
+                        if (!camera.autoFocus) append(" (exposure only — this camera is fixed focus)")
+                    }
+                    true
+                }
+
+                else -> true
+            }
+        }
+
+        focusSeek.max = FOCUS_SEEK_STEPS
+        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val max = controller?.activeCamera()?.minFocusDistance ?: return
+                if (max <= 0f) return
+                val diopters = max * progress / FOCUS_SEEK_STEPS
+                controller?.setFocusDistance(diopters)
+                focusDistanceText.text = focusLabel(diopters)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        autoFocusButton.setOnClickListener {
+            controller?.focusAuto()
+            focusSeek.progress = 0
+            focusDistanceText.setText(R.string.focus_distance_auto)
+        }
+        focusSeek.isEnabled = false
+        autoFocusButton.isEnabled = false
 
         // The camera list is refreshed in onResume() (also on the first launch).
     }
@@ -160,11 +246,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun populateResolutionSpinners(camera: CameraDescriptor) {
-        resolutionSpinner.adapter =
-            spinnerAdapter(camera.sizes.map { "${it.width} x ${it.height}" })
+        resolutions = camera.sizes.map { ResolutionChoice(it, jpegOnly = false) } +
+            camera.jpegSizes.map { ResolutionChoice(it, jpegOnly = true) }
+        resolutionSpinner.adapter = spinnerAdapter(resolutions.map { it.label })
         fpsSpinner.adapter = spinnerAdapter(camera.fpsRates.map { "$it fps" })
         val preferred = camera.fpsRates.indexOf(DEFAULT_FPS)
         fpsSpinner.setSelection(if (preferred >= 0) preferred else camera.fpsRates.size - 1)
+        updatePreviewAspect(camera, resolutions.firstOrNull()?.size)
     }
 
     private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =
@@ -199,18 +287,18 @@ class MainActivity : AppCompatActivity() {
             statusText.setText(R.string.no_cameras)
             return
         }
-        val size = selectedSize(camera)
+        val choice = selectedResolution(camera) ?: ResolutionChoice(camera.largestSize, false)
         val fps = selectedFps(camera)
 
-        // The camera pipeline is bound to the activity lifecycle, so the device must not
-        // suspend while streaming: hold the screen on for as long as the server runs.
+        // The camera session is owned by this activity, so the device must not suspend while
+        // streaming: hold the screen on for as long as the server runs.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val controller = StreamController(this, this)
+        val newController = StreamController(this, displayRotationDegrees())
         val newServer = OpencamoServer(
             port = OpencamoServer.DEFAULT_PORT,
             cameraRepository = repository,
-            streamController = controller,
+            streamController = newController,
             deviceName = Build.MODEL,
             onClientsChanged = { runOnUiThread { updateStatus() } },
         )
@@ -221,15 +309,20 @@ class MainActivity : AppCompatActivity() {
             statusText.text =
                 "Failed to start server on port ${OpencamoServer.DEFAULT_PORT}: ${e.message}"
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            controller.release()
+            newController.release()
             return
         }
 
         server = newServer
-        streamController = controller
-        // Pre-warm the camera at the configuration shown in the UI. Clients can still
-        // request other configurations; the server rebinds and closes the old stream.
-        controller.configure(camera, size, fps)
+        controller = newController
+        if (previewView.holder.surface?.isValid == true) {
+            newController.attachPreview(previewView.holder.surface)
+        }
+        newController.configure(camera, choice.size, fps)
+        updatePreviewAspect(camera, choice.size)
+        focusSeek.isEnabled = camera.minFocusDistance > 0f
+        autoFocusButton.isEnabled = camera.autoFocus
+        focusDistanceText.setText(R.string.focus_distance_auto)
 
         cameraSpinner.isEnabled = false
         resolutionSpinner.isEnabled = false
@@ -248,12 +341,15 @@ class MainActivity : AppCompatActivity() {
         uiHandler.removeCallbacks(statusTicker)
         server?.stop()
         server = null
-        streamController?.release()
-        streamController = null
+        controller?.release()
+        controller = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         cameraSpinner.isEnabled = true
         resolutionSpinner.isEnabled = true
         fpsSpinner.isEnabled = true
+        focusSeek.isEnabled = false
+        autoFocusButton.isEnabled = false
+        focusDistanceText.setText(R.string.focus_distance_auto)
         toggleButton.setText(R.string.start)
         shownFps = 0
         updateStatus()
@@ -265,26 +361,55 @@ class MainActivity : AppCompatActivity() {
             statusText.setText(R.string.status_stopped)
             return
         }
-        val config = activeServer.currentConfig()
-        val active = if (config != null) {
-            "${config.camera.label} - ${config.size.width} x ${config.size.height} @ ${config.fps} fps"
+        val active = controller
+        val camera = active?.activeCamera()
+        val size = active?.activeSize()
+        val fps = active?.activeFps()
+        val measured = if (camera != null && size != null) active.measuredFps(size) else null
+        val config = if (camera != null && size != null) {
+            "${camera.label} - ${size.width} x ${size.height} @ $fps fps" +
+                (measured?.let { " (measured ${"%.1f".format(it)} fps)" } ?: "")
         } else {
             "waiting for first client"
         }
         statusText.text = "Server running on port ${OpencamoServer.DEFAULT_PORT}\n" +
             "Clients connected: ${activeServer.clientCount()}\n" +
             "Delivered: $shownFps fps\n" +
-            "Active: $active"
+            "Active: $config"
+    }
+
+    private fun focusLabel(diopters: Float): String {
+        if (diopters <= 0f) return getString(R.string.focus_distance_infinity)
+        val meters = 1f / diopters
+        val metersText = if (meters >= 10f) "\u221e" else "%.2f m".format(meters)
+        return getString(R.string.focus_distance_value, diopters, metersText)
     }
 
     private fun selectedCamera(): CameraDescriptor? =
         cameras.getOrNull(cameraSpinner.selectedItemPosition)
 
-    private fun selectedSize(camera: CameraDescriptor) =
-        camera.sizes.getOrNull(resolutionSpinner.selectedItemPosition) ?: camera.largestSize
+    private fun selectedResolution(camera: CameraDescriptor): ResolutionChoice? =
+        resolutions.getOrNull(resolutionSpinner.selectedItemPosition)
+            ?: camera.sizes.firstOrNull()?.let { ResolutionChoice(it, false) }
 
-    private fun selectedFps(camera: CameraDescriptor) =
+    private fun selectedFps(camera: CameraDescriptor): Int =
         camera.fpsRates.getOrNull(fpsSpinner.selectedItemPosition) ?: DEFAULT_FPS
+
+    private fun updatePreviewAspect(camera: CameraDescriptor, size: Size?) {
+        val target = size ?: camera.largestSize
+        val rotation = (camera.sensorOrientation - displayRotationDegrees() + 360) % 360
+        val displayedWidth = if (rotation % 180 == 0) target.width else target.height
+        val displayedHeight = if (rotation % 180 == 0) target.height else target.width
+        previewContainer.aspect = displayedHeight.toFloat() / displayedWidth
+    }
+
+    private fun displayRotationDegrees(): Int =
+        when (@Suppress("DEPRECATION") display?.rotation ?: Surface.ROTATION_0) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
 
     private fun serverAddress(): String =
         "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"
@@ -303,5 +428,6 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "MainActivity"
         private const val DEFAULT_FPS = 30
         private const val TICK_INTERVAL_MS = 1000L
+        private const val FOCUS_SEEK_STEPS = 1000
     }
 }

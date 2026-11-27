@@ -1,0 +1,55 @@
+# opencamo MCP server
+
+Exposes the phone's HTTP protocol as [MCP](https://modelcontextprotocol.io) tools so an assistant
+or a VLM can look at the live image and steer the camera: focus at a point, focus by distance,
+zoom, HDR, snapshots.
+
+```
+snapshot(grid=true) -> image with labelled 0..1 axes
+                         |
+                         v
+                 focus(x=0.42, y=0.31)
+```
+
+## Run
+
+```sh
+# Wi-Fi: point at the phone's address shown in the app
+OPENCAMO_URL=http://192.168.0.8:47777 python3 mcp/opencamo_mcp.py
+
+# USB: forward the port first, then use the default 127.0.0.1 URL
+adb forward tcp:47777 tcp:47777
+python3 mcp/opencamo_mcp.py
+```
+
+Requires `mcp` (Python SDK) and nothing else — the server speaks HTTP to the phone with the
+standard library. It runs over stdio, so an MCP client spawns it:
+
+```json
+{
+  "mcpServers": {
+    "opencamo": {
+      "command": "python3",
+      "args": ["/home/asdf/opencamo/mcp/opencamo_mcp.py"],
+      "env": { "OPENCAMO_URL": "http://192.168.0.8:47777" }
+    }
+  }
+}
+```
+
+## Tools
+
+| tool | effect |
+|---|---|
+| `list_cameras` | cameras, resolutions, `measured_fps`, zoom/focus/HDR support |
+| `snapshot(camera, grid, max_width)` | single JPEG (+ grid) as an MCP image |
+| `focus(x, y)` | AF/AE metering at normalized coordinates of the snapshot |
+| `focus_distance(diopters)` | manual focus, `0` = infinity, larger = closer |
+| `focus_distance_meters(meters)` | same, expressed in metres |
+| `focus_auto()` | back to continuous AF |
+| `zoom(ratio)` | sensor zoom; `< 1` selects the ultra-wide where exposed |
+| `hdr(on)` | SCENE_MODE_HDR (or the HAL's vendor HDR key) |
+| `status()` | active config, measured fps, clients, zoom/HDR state |
+
+Recommended loop for a VLM: `snapshot(grid=true)` → read the axis labels → `focus(x, y)` →
+`snapshot(grid=false)` to verify.

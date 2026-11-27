@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""opencamo MCP server — drive an Android phone camera (opencamo) from an MCP client.
+
+Exposes the phone's HTTP protocol as MCP tools so an assistant or VLM can look at the
+live image (optionally with a coordinate grid), then focus, zoom or toggle HDR.
+
+Run over stdio:
+
+    OPENCAMO_URL=http://192.168.0.8:47777 python3 mcp/opencamo_mcp.py
+
+With the phone on USB, forward the port first and keep the default 127.0.0.1 URL:
+
+    adb forward tcp:47777 tcp:47777
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from mcp.server.mcpserver import Image, MCPServer
+
+BASE_URL = os.environ.get("OPENCAMO_URL", "http://127.0.0.1:47777").rstrip("/")
+TIMEOUT_S = float(os.environ.get("OPENCAMO_TIMEOUT", "20"))
+
+server = MCPServer(
+    name="opencamo",
+    instructions=(
+        "Controls a phone used as a webcam. Typical loop: call snapshot with grid=true, "
+        "read the printed 0..1 axis labels, then call focus(x, y) with the coordinates of "
+        "the subject. Use focus_distance(diopters) for deterministic manual focus "
+        "(0 = infinity, larger = closer) when autofocus hunts."
+    ),
+)
+
+
+def _request(path: str, params: dict[str, Any] | None = None) -> tuple[bytes, str]:
+    url = BASE_URL + path
+    if params:
+        clean = {k: v for k, v in params.items() if v not in (None, "")}
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean)
+    with urllib.request.urlopen(url, timeout=TIMEOUT_S) as response:
+        return response.read(), response.headers.get("Content-Type", "")
+
+
+def _json(path: str, params: dict[str, Any] | None = None) -> Any:
+    body, _ = _request(path, params)
+    return json.loads(body)
+
+
+@server.tool(description="List cameras, resolutions, measured fps, zoom/focus/HDR support.")
+def list_cameras() -> dict:
+    caps = _json("/v1/capabilities")
+    return {
+        "device": caps.get("device_name"),
+        "version": caps.get("version"),
+        "features": caps.get("features"),
+        "cameras": [
+            {
+                "id": cam["id"],
+                "label": cam["label"],
+                "hidden": cam.get("hidden", False),
+                "facing": cam.get("facing"),
+                "auto_focus": cam.get("auto_focus"),
+                "manual_focus": cam.get("focus", {}).get("manual"),
+                "max_distance": cam.get("focus", {}).get("max_distance"),
+                "zoom": cam.get("zoom"),
+                "hdr": cam.get("hdr"),
+                "largest": "{}x{}".format(
+                    *max(
+                        ((r["width"], r["height"]) for r in cam["resolutions"]),
+                        key=lambda size: size[0] * size[1],
+                    )
+                ),
+                "resolutions": [
+                    {
+                        "size": f'{r["width"]}x{r["height"]}',
+                        "fps": r.get("fps"),
+                        "measured_fps": r.get("measured_fps"),
+                        "path": r.get("path"),
+                    }
+                    for r in cam["resolutions"][:12]
+                ],
+            }
+            for cam in caps.get("cameras", [])
+        ],
+    }
+
+
+@server.tool(
+    description=(
+        "Grab a single frame. grid=true overlays labelled 0..1 axes so you can pick "
+        "focus coordinates from the image."
+    )
+)
+def snapshot(camera: str = "back", grid: bool = True, max_width: int = 960) -> list:
+    body, _ = _request(
+        "/v1/snapshot",
+        {"camera": camera, "grid": "1" if grid else "0", "max": max_width},
+    )
+    hint = (
+        "Coordinates are normalized: x grows right, y grows down, both 0..1, "
+        "relative to this image. Call focus(x, y) with the point to focus on."
+    )
+    return [Image(data=body, format="jpeg"), hint]
+
+
+@server.tool(description="Tap-to-focus (AF + AE) at normalized coordinates of the image.")
+def focus(x: float, y: float, camera: str = "") -> dict:
+    return _json("/v1/focus", {"x": x, "y": y, "camera": camera})
+
+
+@server.tool(
+    description=(
+        "Manual focus by distance in diopters (1/metre). 0 = infinity, larger = closer; "
+        "the camera's max is reported by list_cameras as max_distance."
+    )
+)
+def focus_distance(diopters: float) -> dict:
+    return _json("/v1/focus", {"distance": diopters})
+
+
+@server.tool(description="Manual focus by distance in metres (0 = infinity).")
+def focus_distance_meters(meters: float) -> dict:
+    diopters = 0.0 if meters <= 0 else 1.0 / meters
+    return _json("/v1/focus", {"distance": diopters})
+
+
+@server.tool(description="Restore continuous autofocus and auto exposure.")
+def focus_auto() -> dict:
+    return _json("/v1/focus/auto")
+
+
+@server.tool(description="Set zoom ratio; below 1.0 switches to the ultra-wide sensor when supported.")
+def zoom(ratio: float) -> dict:
+    return _json("/v1/zoom", {"ratio": ratio})
+
+
+@server.tool(description="Enable or disable HDR (SCENE_MODE_HDR, or the HAL's vendor HDR key).")
+def hdr(on: bool) -> dict:
+    return _json("/v1/hdr", {"on": "1" if on else "0"})
+
+
+@server.tool(description="Show the active configuration, measured fps, clients and focus/zoom state.")
+def status() -> dict:
+    return _json("/v1/stats")
+
+
+if __name__ == "__main__":
+    server.run()

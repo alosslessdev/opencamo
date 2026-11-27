@@ -84,6 +84,49 @@ Content-Length: <n>\r\n
 - Changing `width`/`height`/`fps`/`camera` requires a new request; the phone
   closes the old stream when a new one is requested (single active stream).
 - `400` with JSON `{"error": "..."}` for bad params, `404` for unknown camera.
+- `fps` in capabilities is the advertised rate; `measured_fps` (per resolution) is the live
+  one-second EWMA of frames actually delivered for that size, absent until something streamed.
+- `path` is `yuv` for the normal live pipeline and `jpeg` for HAL-JPEG-only sizes.
+- Cameras not present in `cameraIdList` (some OEMs hide extra rear sensors) are still listed with
+  `"hidden": true` when the HAL lets them be opened.
+
+### `GET /v1/snapshot?camera&width&height&fps&grid&max`
+
+Single `image/jpeg` of the current stream (configures the camera when no stream client owns it).
+`grid=1` overlays labelled 0..1 axes (10% steps, 0.5 emphasised) so a human or a VLM can read off
+coordinates; `max` caps the long edge (default 960, `0` keeps native).
+`503` when no frame is available within the timeout.
+
+### `GET /v1/focus?x&y`
+
+Tap-to-focus: AF and AE metering at normalized coordinates of the *streamed* (upright) image,
+`x`/`y` in 0..1. Response: `{"ok":true,"x":..,"y":..,"camera":"back","auto_focus":true}`.
+This is the tap-to-focus form; the manual form uses `distance` instead of `x`/`y`.
+
+### `GET /v1/focus?distance=<diopters>`
+
+Manual focus by distance: `1/metre`, `0` = infinity, clamped to the camera's
+`max_distance` (from capabilities). Deterministic — no hunting. `400` when the lens is fixed.
+
+### `GET /v1/focus/auto`
+
+Restores continuous AF/AE (clears manual distance and metering regions).
+
+### `GET /v1/zoom?ratio=<float>`
+
+Sensor zoom ratio, clamped to the camera's `zoom` range (values < 1 select the ultra-wide on
+devices that expose it). Response: `{"ok":true,"zoom":2.0,"min":1.0,"max":8.0}`.
+
+### `GET /v1/hdr?on=<0|1>`
+
+HDR capture. Uses the standard Camera2 `CONTROL_SCENE_MODE = CONTROL_SCENE_MODE_HDR`; when the HAL
+does not advertise that scene mode the phone falls back to a vendor `*HDRMode*` request key.
+Response: `{"ok":true,"hdr":true,"mechanism":"scene_mode"}`; `400` when neither exists.
+
+### `GET /v1/stats`
+
+`{"clients":0,"delivered":123,"zoom":1.0,"hdr":false,"active":{"camera":"back","width":1280,
+"height":720,"fps":30,"measured_fps":29.8}}` plus `"error"` when the camera pipeline reported one.
 
 ### `GET /v1/ping`
 

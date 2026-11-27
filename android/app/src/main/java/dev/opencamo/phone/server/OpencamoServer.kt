@@ -26,16 +26,20 @@ data class StreamConfig(
 }
 
 /**
- * Minimal HTTP/1.1 server implementing the opencamo wire protocol v1 on raw [ServerSocket]s:
+ * Minimal HTTP/1.1 server implementing the opencamo wire protocol:
  *
- *  - `GET /v1/capabilities` – JSON camera/resolution/fps list, re-queried per request
+ *  - `GET /v1/capabilities` – cameras, exact resolutions, measured frame rates, zoom/focus support
  *  - `GET /v1/stream?camera&width&height&fps` – multipart MJPEG, boundary `frame`
+ *  - `GET /v1/snapshot?camera&width&height&fps&grid&max` – single JPEG (optional coordinate grid)
+ *  - `GET /v1/focus?x&y` – tap-to-focus at normalized coordinates of the streamed image
+ *  - `GET /v1/focus/auto` – back to continuous auto focus
+ *  - `GET /v1/zoom?ratio=` – sensor zoom / lens switch (e.g. 0.6 for the ultra-wide)
+ *  - `GET /v1/stats` – active configuration, measured fps, clients
  *  - `GET /v1/ping` – `pong`
  *
- * Only one stream configuration is active at a time: a request with a new camera/width/height/
- * fps closes the sessions of the previous configuration. Clients that request the same
- * configuration join the running stream; every session writer reads only the latest frame
- * from the [FrameHub][dev.opencamo.phone.camera.FrameHub] (drop, never queue).
+ * Only one camera configuration is active at a time: a request with a new camera/width/height/fps
+ * reconfigured the single camera session. Clients that request the same configuration share it;
+ * every session writer reads only the latest frame (drop, never queue).
  */
 class OpencamoServer(
     private val port: Int,
@@ -143,6 +147,12 @@ class OpencamoServer(
                 PATH_CAPABILITIES -> sendJson(output, STATUS_OK, buildCapabilities())
                 PATH_PING -> sendPong(output)
                 PATH_STREAM -> handleStream(socket, output, parseQuery(query))
+                PATH_SNAPSHOT -> handleSnapshot(output, parseQuery(query))
+                PATH_FOCUS -> handleFocus(output, parseQuery(query))
+                PATH_FOCUS_AUTO -> handleFocusAuto(output, parseQuery(query))
+                PATH_ZOOM -> handleZoom(output, parseQuery(query))
+                PATH_HDR -> handleHdr(output, parseQuery(query))
+                PATH_STATS -> sendJson(output, STATUS_OK, buildStats())
                 else -> sendError(output, 404, "not found")
             }
         } catch (e: IOException) {
@@ -168,29 +178,106 @@ class OpencamoServer(
             val resolutions = JSONArray()
             for (size in camera.sizes) {
                 resolutions.put(
-                    JSONObject()
-                        .put("width", size.width)
-                        .put("height", size.height)
-                        .put("fps", JSONArray(camera.fpsRates))
+                    resolutionJson(camera, size, "yuv")
                 )
             }
-            camerasJson.put(
-                JSONObject()
-                    .put("id", camera.id)
-                    .put("label", camera.label)
-                    .put("resolutions", resolutions)
-            )
+            for (size in camera.jpegSizes) {
+                resolutions.put(
+                    resolutionJson(camera, size, "jpeg")
+                )
+            }
+            val json = JSONObject()
+                .put("id", camera.id)
+                .put("label", camera.label)
+                .put("resolutions", resolutions)
+                .put(
+                    "facing",
+                    when (camera.lensFacing) {
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK -> "back"
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                        else -> "external"
+                    },
+                )
+                .put("sensor_orientation", camera.sensorOrientation)
+                .put("hidden", camera.hidden)
+                .put("auto_focus", camera.autoFocus)
+                .put("hdr", camera.hdrMechanism != null)
+                .put(
+                    "focus",
+                    JSONObject()
+                        .put("tap", camera.autoFocus)
+                        .put("auto", camera.autoFocus)
+                        .put("manual", camera.minFocusDistance > 0f)
+                        .put("max_distance", camera.minFocusDistance),
+                )
+            camera.zoomRange?.let {
+                json.put("zoom", JSONObject().put("min", it.lower).put("max", it.upper))
+            }
+            camerasJson.put(json)
         }
         return JSONObject()
             .put("protocol", PROTOCOL_VERSION)
             .put("app", APP_ID)
             .put("version", APP_VERSION)
             .put("device_name", deviceName)
+            .put(
+                "features",
+                JSONObject()
+                    .put("snapshot", true)
+                    .put("grid", true)
+                    .put("focus", true)
+                    .put("zoom", true)
+                    .put("measured_fps", true),
+            )
             .put("cameras", camerasJson)
             .toString()
     }
 
+    private fun resolutionJson(camera: CameraDescriptor, size: Size, path: String): JSONObject {
+        val json = JSONObject()
+            .put("width", size.width)
+            .put("height", size.height)
+            .put("fps", JSONArray(camera.fpsRates))
+            .put("path", path)
+        streamController.measuredFps(camera, size)?.let { json.put("measured_fps", round1(it)) }
+        return json
+    }
+
+    private fun buildStats(): String {
+        val config = currentConfig
+        val json = JSONObject()
+            .put("clients", clientCount())
+            .put("delivered", deliveredCount())
+            .put("zoom", round1(streamController.activeZoom().toDouble()))
+            .put("hdr", streamController.hdrEnabled())
+        if (config != null) {
+            val active = JSONObject()
+                .put("camera", config.camera.id)
+                .put("width", config.size.width)
+                .put("height", config.size.height)
+                .put("fps", config.fps)
+            streamController.measuredFps(config.camera, config.size)?.let {
+                active.put("measured_fps", round1(it))
+            }
+            json.put("active", active)
+        }
+        streamController.lastError?.let { json.put("error", it) }
+        return json.toString()
+    }
+
     // ------------------------------------------------------------------------------- streaming
+
+    /** Resolves `width`/`height` against the camera's live sizes and its JPEG-only sizes. */
+    private fun requestedSize(camera: CameraDescriptor, query: Map<String, String>): Size? {
+        val width = query[PARAM_WIDTH]?.toIntOrNull()
+        val height = query[PARAM_HEIGHT]?.toIntOrNull()
+        if (width == null || height == null) return null
+        return camera.size(width, height)
+            ?: camera.jpegSizes.firstOrNull { it.width == width && it.height == height }
+    }
+
+    private fun requestedFps(camera: CameraDescriptor, query: Map<String, String>): Int =
+        camera.clampFps(query[PARAM_FPS]?.toIntOrNull() ?: DEFAULT_FPS)
 
     private fun handleStream(socket: Socket, output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
@@ -212,11 +299,10 @@ class OpencamoServer(
                     sendError(output, 400, "width and height must be integers")
                     return
                 }
-                camera.sizes.find { it.width == width && it.height == height }
-                    ?: run {
-                        sendError(output, 400, "unsupported resolution: ${width}x${height}")
-                        return
-                    }
+                requestedSize(camera, query) ?: run {
+                    sendError(output, 400, "unsupported resolution: ${width}x${height}")
+                    return
+                }
             }
             else -> {
                 sendError(output, 400, "width and height must be specified together")
@@ -298,17 +384,205 @@ class OpencamoServer(
         streamSessions.clear()
     }
 
+    // -------------------------------------------------------------------------- snapshot & focus
+
+    private fun handleSnapshot(output: OutputStream, query: Map<String, String>) {
+        val cameras = cameraRepository.query()
+        val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+        val camera = cameras.find { it.id == cameraId }
+            ?: run {
+                sendError(output, 404, "unknown camera: $cameraId")
+                return
+            }
+
+        // A running stream owns the camera; otherwise configure it for this snapshot.
+        if (clientCount() == 0 || streamController.activeCamera()?.camera2Id != camera.camera2Id) {
+            val size = requestedSize(camera, query) ?: camera.largestSize
+            streamController.configure(camera, size, requestedFps(camera, query))
+        }
+
+        val frame = awaitFrame(SNAPSHOT_TIMEOUT_MS)
+            ?: run {
+                sendError(output, 503, "no frame available yet")
+                return
+            }
+        val grid = query[PARAM_GRID] == "1" || query[PARAM_GRID].equals("true", ignoreCase = true)
+        val maxWidth = query[PARAM_MAX]?.toIntOrNull()?.takeIf { it > 0 } ?: DEFAULT_SNAPSHOT_MAX
+        val body = SnapshotRenderer.render(frame, grid, maxWidth)
+        sendBinary(output, "image/jpeg", body)
+    }
+
+    private fun handleFocus(output: OutputStream, query: Map<String, String>) {
+        val distance = query[PARAM_DISTANCE]?.toFloatOrNull()
+        if (distance != null) {
+            handleFocusDistance(output, query, distance)
+            return
+        }
+        val x = query[PARAM_X]?.toDoubleOrNull()
+        val y = query[PARAM_Y]?.toDoubleOrNull()
+        if (x == null || y == null || x !in 0.0..1.0 || y !in 0.0..1.0) {
+            sendError(output, 400, "x and y must be numbers in 0..1")
+            return
+        }
+        val camera = streamController.activeCamera() ?: run {
+            val requested = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            cameraRepository.query().find { it.id == requested } ?: run {
+                sendError(output, 404, "unknown camera: $requested")
+                return
+            }
+        }
+        if (streamController.activeCamera() == null) {
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        streamController.focusAt(x, y)
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject()
+                .put("ok", true)
+                .put("x", round3(x))
+                .put("y", round3(y))
+                .put("camera", camera.id)
+                .put("auto_focus", camera.autoFocus)
+                .toString(),
+        )
+    }
+
+    private fun handleFocusDistance(output: OutputStream, query: Map<String, String>, diopters: Float) {
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        val applied = streamController.setFocusDistance(diopters)
+            ?: run {
+                sendError(output, 400, "camera has a fixed lens (no manual focus)")
+                return
+            }
+        val meters = if (applied <= 0f) 0.0 else 1.0 / applied
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject()
+                .put("ok", true)
+                .put("distance", round3(applied.toDouble()))
+                .put("meters", if (applied <= 0f) JSONObject.NULL else round3(meters))
+                .put("infinity", applied <= 0f)
+                .put("max_distance", streamController.activeCamera()?.minFocusDistance ?: 0f)
+                .toString(),
+        )
+    }
+
+    private fun handleFocusAuto(output: OutputStream, query: Map<String, String>) {
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        streamController.focusAuto()
+        sendJson(output, STATUS_OK, JSONObject().put("ok", true).put("auto", true).toString())
+    }
+
+    private fun handleZoom(output: OutputStream, query: Map<String, String>) {
+        val ratio = query[PARAM_RATIO]?.toFloatOrNull()
+            ?: run {
+                sendError(output, 400, "ratio must be a number")
+                return
+            }
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        val applied = streamController.setZoom(ratio)
+            ?: run {
+                sendError(output, 400, "camera does not support zoom")
+                return
+            }
+        val range = streamController.activeCamera()?.zoomRange
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject()
+                .put("ok", true)
+                .put("zoom", round1(applied.toDouble()))
+                .put("min", range?.lower ?: 1f)
+                .put("max", range?.upper ?: 1f)
+                .toString(),
+        )
+    }
+
+    private fun handleHdr(output: OutputStream, query: Map<String, String>) {
+        val on = when (query[PARAM_ON]?.lowercase()) {
+            "1", "true", "on" -> true
+            "0", "false", "off" -> false
+            else -> {
+                sendError(output, 400, "on must be 1/0")
+                return
+            }
+        }
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        val applied = streamController.setHdr(on)
+            ?: run {
+                sendError(output, 400, "camera does not support hdr")
+                return
+            }
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject()
+                .put("ok", true)
+                .put("hdr", applied)
+                .put("mechanism", streamController.activeCamera()?.hdrMechanism ?: "none")
+                .toString(),
+        )
+    }
+
+    private fun awaitFrame(timeoutMs: Long): ByteArray? {
+        val start = streamController.hub.sequence
+        if (start > 0) streamController.latestFrame()?.let { return it }
+        return streamController.hub.awaitNext(start, timeoutMs)?.data
+    }
+
     // ------------------------------------------------------------------------- response writes
 
     private fun sendJson(output: OutputStream, statusLine: String, body: String) {
-        val bytes = body.toByteArray(Charsets.UTF_8)
+        sendBinary(output, "application/json", body.toByteArray(Charsets.UTF_8), statusLine)
+    }
+
+    private fun sendBinary(
+        output: OutputStream,
+        contentType: String,
+        body: ByteArray,
+        statusLine: String = STATUS_OK,
+    ) {
         val head = "HTTP/1.1 $statusLine\r\n" +
-            "Content-Type: application/json\r\n" +
-            "Content-Length: ${bytes.size}\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: ${body.size}\r\n" +
             "Connection: close\r\n" +
             "\r\n"
         output.write(head.toByteArray(Charsets.US_ASCII))
-        output.write(bytes)
+        output.write(body)
         output.flush()
     }
 
@@ -317,6 +591,7 @@ class OpencamoServer(
             400 -> "400 Bad Request"
             404 -> "404 Not Found"
             405 -> "405 Method Not Allowed"
+            503 -> "503 Service Unavailable"
             else -> "$code Error"
         }
         sendJson(output, statusLine, JSONObject().put("error", message).toString())
@@ -388,6 +663,10 @@ class OpencamoServer(
         return out.toString()
     }
 
+    private fun round1(value: Double): Double = kotlin.math.round(value * 10) / 10.0
+
+    private fun round3(value: Double): Double = kotlin.math.round(value * 1000) / 1000.0
+
     companion object {
         const val DEFAULT_PORT = 47777
 
@@ -395,19 +674,34 @@ class OpencamoServer(
         private const val STATUS_OK = "200 OK"
         private const val PROTOCOL_VERSION = 1
         private const val APP_ID = "opencamo"
-        private const val APP_VERSION = "0.1.0"
+        private const val APP_VERSION = "0.2.0"
 
         private const val PATH_CAPABILITIES = "/v1/capabilities"
         private const val PATH_STREAM = "/v1/stream"
+        private const val PATH_SNAPSHOT = "/v1/snapshot"
+        private const val PATH_FOCUS = "/v1/focus"
+        private const val PATH_FOCUS_AUTO = "/v1/focus/auto"
+        private const val PATH_ZOOM = "/v1/zoom"
+        private const val PATH_HDR = "/v1/hdr"
+        private const val PATH_STATS = "/v1/stats"
         private const val PATH_PING = "/v1/ping"
 
         private const val PARAM_CAMERA = "camera"
         private const val PARAM_WIDTH = "width"
         private const val PARAM_HEIGHT = "height"
         private const val PARAM_FPS = "fps"
+        private const val PARAM_GRID = "grid"
+        private const val PARAM_MAX = "max"
+        private const val PARAM_X = "x"
+        private const val PARAM_Y = "y"
+        private const val PARAM_RATIO = "ratio"
+        private const val PARAM_ON = "on"
+        private const val PARAM_DISTANCE = "distance"
 
         private const val DEFAULT_CAMERA_ID = "back"
         private const val DEFAULT_FPS = 30
+        private const val DEFAULT_SNAPSHOT_MAX = 960
+        private const val SNAPSHOT_TIMEOUT_MS = 8000L
 
         private const val MAX_HEADER_LINES = 100
         private const val PONG = "pong"

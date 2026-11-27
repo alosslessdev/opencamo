@@ -4,9 +4,11 @@ Turns the phone into a LAN webcam: a small HTTP server serves live MJPEG frames
 from the camera, implementing the wire protocol defined in
 [`../PROTOCOL.md`](../PROTOCOL.md) on port **47777**.
 
-- Kotlin, min SDK 26, target SDK 34, CameraX 1.3.1
+- Kotlin, min SDK 26, target SDK 34, Camera2 (no CameraX)
 - Package: `dev.opencamo.phone`
 - Endpoints: `GET /v1/capabilities`, `GET /v1/stream?camera&width&height&fps`,
+  `GET /v1/snapshot?grid=1`, `GET /v1/focus?x&y` / `?distance=`, `GET /v1/focus/auto`,
+  `GET /v1/zoom?ratio=`, `GET /v1/hdr?on=`, `GET /v1/stats`,
   `GET /v1/ping`
 - Raw `ServerSocket` HTTP server (no third-party HTTP library)
 - Latest-frame-wins streaming: frames are dropped, never queued, so latency stays
@@ -69,6 +71,29 @@ command after reconnecting.
 Starting the server sets `FLAG_KEEP_SCREEN_ON` for as long as it runs, because
 the CameraX pipeline is bound to the activity lifecycle and would stop with the
 screen; stopping the server clears the flag and lets the device sleep again.
+
+## Cameras and resolutions
+
+- Enumeration is Camera2-based and includes ids the HAL resolves but Android leaves out of
+  `cameraIdList`; some OEMs ship extra rear sensors that way. They appear as `back2`, `back3`, …
+  with `"hidden": true` in capabilities.
+- Each camera's `resolutions` are its YUV output sizes (the live pipeline) plus JPEG-only sizes
+  when the HAL advertises `getHighResolutionOutputSizes` (`"path": "jpeg"`, otherwise `"yuv"`).
+  The requested size is used exactly; nothing is rescaled.
+- `measured_fps` per resolution is a one-second EWMA of frames actually delivered, not the
+  advertised AE range.
+- 108 MP / "ultra high pixel": the stock camera enables that mode only when the camera's capture
+  sizes include `11712x8784` or `12000x9000` (`ConstantValue.CAMERA_RESOLUTION_108M` in
+  `HnCamera2/base-master.apk`). On the MTN-NX3 every rear sensor reports a 4000x3000 pixel array
+  and no high-resolution sizes, so no third-party Camera2 app can produce a 108 MP frame.
+
+## Preview, focus and HDR
+
+- The app shows a live preview. Tap it to focus and meter exposure at that point; the slider
+  under the preview sets focus distance in diopters (0 = infinity) for deterministic manual focus
+  where the lens supports it, and **Auto** returns to continuous AF.
+- HDR toggles the standard `CONTROL_SCENE_MODE_HDR` (the HAL advertises scene mode 18 on every
+  camera); the vendor `*HDRMode*` request key is used only when the scene mode is missing.
 
 ## Permissions
 
