@@ -98,11 +98,24 @@ screen; stopping the server clears the flag and lets the device sleep again.
   `sensorRemosaicSupported`, `superResolutionPictureSize=[12000 9000]`) that are not exposed as
   Camera2 capabilities, so a normal app cannot request it.
 
+## Exposure and metering
+
+- Automatic exposure: EV compensation slider (−2…+2 in 1/6 steps on this device), AE lock, and a
+  metering mode picker — **Point** (meters at the tap/focus point), **Whole scene** (matrix), or
+  **Highlights** (meters the brightest 1/16th cell, refreshed every 2 s, to protect highlights).
+- Manual exposure: ISO and shutter time (`/v1/exposure?iso=&shutter_ns=`, range per camera), with
+  `CONTROL_AE_MODE_OFF`; **Auto** returns to the AE loop.
+- Tapping the preview or calling `/v1/focus?x&y` moves the metering point in Point mode.
+
 ## Preview, focus and HDR
 
 - The app shows a live preview. Tap it to focus and meter exposure at that point; the slider
   under the preview sets focus distance in diopters (0 = infinity) for deterministic manual focus
   where the lens supports it, and **Auto** returns to continuous AF.
+- An explicit focus pick locks the lens by default (`policy=implicit`): the AF scan runs, then the
+  lens freezes. The lock releases automatically when the locked area stops looking like the
+  subject (luma/contrast watch) or when auto focus is requested; `policy=always` keeps it locked
+  until released, `policy=off` never locks. **Lock focus** freezes the lens on demand.
 - HDR toggles the standard `CONTROL_SCENE_MODE_HDR` (the HAL advertises scene mode 18 on every
   camera); the vendor `*HDRMode*` request key is used only when the scene mode is missing.
 

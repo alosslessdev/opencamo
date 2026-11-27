@@ -103,6 +103,16 @@ Tap-to-focus: AF and AE metering at normalized coordinates of the *streamed* (up
 `x`/`y` in 0..1. Response: `{"ok":true,"x":..,"y":..,"camera":"back","auto_focus":true}`.
 This is the tap-to-focus form; the manual form uses `distance` instead of `x`/`y`.
 
+### `GET /v1/focus?lock=<0|1>&policy=<implicit|always|off>`
+
+`lock=1` freezes the lens at its current position (no re-focus, AE keeps running); `lock=0`
+resumes autofocus. `policy` decides what an explicit pick (tap or `?x&y`) does:
+
+- `implicit` (default) – scan, then freeze the lens; automatically resume when the locked area
+  stops looking like the subject (luma/contrast watch).
+- `always` – stay locked until `lock=0` or `/v1/focus/auto`.
+- `off` – never lock; a pick only moves the AF metering region.
+
 ### `GET /v1/focus?distance=<diopters>`
 
 Manual focus by distance: `1/metre`, `0` = infinity, clamped to the camera's
@@ -122,6 +132,38 @@ devices that expose it). Response: `{"ok":true,"zoom":2.0,"min":1.0,"max":8.0}`.
 HDR capture. Uses the standard Camera2 `CONTROL_SCENE_MODE = CONTROL_SCENE_MODE_HDR`; when the HAL
 does not advertise that scene mode the phone falls back to a vendor `*HDRMode*` request key.
 Response: `{"ok":true,"hdr":true,"mechanism":"scene_mode"}`; `400` when neither exists.
+
+### `GET /v1/exposure?ev=<float>`
+
+Auto exposure with compensation. Applied value is clamped to the camera's range
+(`exposure.ev_min`/`ev_max` in capabilities) and returned with the resulting state.
+
+### `GET /v1/exposure?iso=<int>&shutter_ns=<long>`
+
+Manual exposure: `CONTROL_AE_MODE_OFF` with `SENSOR_SENSITIVITY` and `SENSOR_EXPOSURE_TIME`
+(also accepts `shutter=<seconds>`). Requires `MANUAL_SENSOR`; values are clamped to
+`exposure.iso` / `exposure.shutter_ns`. `400` when the camera has no manual sensor.
+
+### `GET /v1/exposure?lock=<0|1>`
+
+AE lock: freezes the exposure the auto loop settled on (or resumes it).
+
+### `GET /v1/metering?mode=point|scene|highlight[&x&y]`
+
+Automatic-exposure metering strategy:
+
+- `point` – meter a weighted region at `x`/`y` (normalized), or at the last tap point / frame
+  centre when omitted. Tapping the preview also moves the metering point.
+- `scene` – no AE region: full-frame matrix metering.
+- `highlight` – meter the brightest 1/16th cell of the current frame to protect highlights;
+  refreshed every 2 s while active.
+
+### `GET /v1/exposure/auto`
+
+Clears EV bias, AE lock and manual ISO/shutter.
+
+All exposure calls return `{"ok":true,"ev":..,"ev_index":..,"lock":..,"iso":..,"shutter_ns":..,
+"manual":..}` plus the camera's ranges.
 
 ### `GET /v1/stats`
 

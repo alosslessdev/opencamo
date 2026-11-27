@@ -38,6 +38,13 @@ data class CameraDescriptor(
     val hdrMechanism: String?,
     /** Diopters; 0 means fixed focus (no manual lens control). 1/metre. */
     val minFocusDistance: Float,
+    /** AE compensation index range and EV per index. */
+    val evRange: Range<Int>?,
+    val evStep: Float,
+    /** Manual exposure (ISO / shutter) support and clamps. */
+    val manualExposure: Boolean,
+    val isoRange: Range<Int>?,
+    val shutterRange: Range<Long>?,
     /** True when the id is not part of `cameraIdList` (OEM-hidden rear sensor). */
     val hidden: Boolean,
 ) {
@@ -174,6 +181,17 @@ class CameraRepository(private val context: Context) {
                 ?: intArrayOf()
             val minFocusDistance =
                 characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val evRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val evStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                ?.toFloat() ?: 0f
+            val isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val shutterRange =
+                characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val manualExposure = (characteristics.get(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES,
+            ) ?: intArrayOf()).contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
+            )
             val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
                 ?: intArrayOf()
             // Camera2 exposes HDR as CONTROL_SCENE_MODE_HDR; some HALs only offer a vendor request key.
@@ -191,7 +209,9 @@ class CameraRepository(private val context: Context) {
             Log.i(
                 TAG,
                 "camera $camera2Id sceneModes=" + sceneModes.joinToString(",") +
-                    " hdr=" + hdrMechanism + " minFocus=" + minFocusDistance,
+                    " hdr=" + hdrMechanism + " minFocus=" + minFocusDistance +
+                    " ev=" + evRange + "/" + evStep + " manualExp=" + manualExposure +
+                    " iso=" + isoRange + " shutter=" + shutterRange,
             )
 
             descriptors += CameraDescriptor(
@@ -215,6 +235,11 @@ class CameraRepository(private val context: Context) {
                 },
                 hdrMechanism = hdrMechanism,
                 minFocusDistance = minFocusDistance,
+                evRange = evRange,
+                evStep = evStep,
+                manualExposure = manualExposure,
+                isoRange = isoRange,
+                shutterRange = shutterRange,
                 hidden = camera2Id !in listed,
             )
             Log.i(

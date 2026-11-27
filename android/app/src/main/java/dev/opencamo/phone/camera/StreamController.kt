@@ -89,6 +89,37 @@ class FrameHub {
     }
 }
 
+/** When an explicit focus pick should freeze the lens. */
+enum class FocusLockPolicy {
+    /** Lock after a tap/API pick and release when the locked area stops looking like the subject. */
+    IMPLICIT,
+
+    /** Stay locked until an explicit unlock or auto-focus. */
+    ALWAYS,
+
+    /** Never lock: explicit picks only move the AF metering region. */
+    OFF,
+}
+
+/** Luma statistics of the locked region and of the whole frame. */
+class RegionStats(
+    val regionMean: Float,
+    val regionStd: Float,
+    val frameMean: Float,
+)
+
+/** Automatic-exposure metering strategy. */
+enum class MeteringMode {
+    /** Meter at the focus point (tap) or the frame centre. */
+    POINT,
+
+    /** Full-frame matrix metering (no AE region). */
+    SCENE,
+
+    /** Meter on the brightest area of the frame to protect highlights. */
+    HIGHLIGHT,
+}
+
 /**
  * Camera2 pipeline: one camera open at a time, a repeating YUV request (optionally with a preview
  * surface), touch-to-focus/AE metering, zoom, and per-configuration frame-rate measurement.
@@ -138,6 +169,13 @@ class StreamController(
                 lastLensDistance = lens
                 Log.i(TAG, "afState=$state lens=$lens")
             }
+            val config = current
+            if (config != null && config.pendingLock &&
+                (state == android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    state == android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED)
+            ) {
+                lockFocusAtCurrentLens(config, lens)
+            }
         }
     }
 
@@ -154,12 +192,29 @@ class StreamController(
     ) {
         /** True when the size is only available as a HAL JPEG (full-resolution sensor mode). */
         val jpegOnly: Boolean = camera.sizes.none { it.width == size.width && it.height == size.height }
-        var zoom: Float = 1.0f
-        var hdr: Boolean = false
+        @Volatile var zoom: Float = 1.0f
+        @Volatile var hdr: Boolean = false
         /** Manual lens position in diopters; null keeps AF. */
-        var manualFocus: Float? = null
+        @Volatile var manualFocus: Float? = null
         /** Tap-to-focus metering region; when set, AF locks there instead of hunting. */
-        var focusRegion: MeteringRectangle? = null
+        @Volatile var focusRegion: MeteringRectangle? = null
+        /** AE compensation index (0 = no bias). */
+        @Volatile var evIndex: Int = 0
+        /** AE lock (holds the exposure the auto loop settled on). */
+        @Volatile var aeLock: Boolean = false
+        /** Manual exposure; both set together, null keeps the auto loop. */
+        @Volatile var manualIso: Int? = null
+        @Volatile var manualShutterNs: Long? = null
+        /** AE-only region (separate from the AF lock region). */
+        @Volatile var aeRegion: MeteringRectangle? = null
+        @Volatile var meteringMode: MeteringMode = MeteringMode.POINT
+        /** Set while an explicit focus pick is being settled; the lens freezes when AF locks. */
+        @Volatile var pendingLock: Boolean = false
+        @Volatile var focusLocked: Boolean = false
+        /** Explicit picks lock implicitly; `always` keeps it; `off` never locks. */
+        @Volatile var lockPolicy: FocusLockPolicy = FocusLockPolicy.IMPLICIT
+        /** Region statistics captured at lock time, used to notice the subject leaving. */
+        @Volatile var lockReference: RegionStats? = null
         val key: String get() = "${camera.id}:${size.width}x${size.height}:$fps"
         val sizeKey: String get() = "${camera.id}:${size.width}x${size.height}"
     }
@@ -219,13 +274,8 @@ class StreamController(
         val config = current ?: return null
         val range = config.camera.zoomRange ?: return null
         val clamped = ratio.coerceIn(range.lower, range.upper)
-        handler.post {
-            config.zoom = clamped
-            val dev = device ?: return@post
-            val ses = session ?: return@post
-            val request = buildRepeatingRequest(dev, config) ?: return@post
-            ses.setRepeatingRequest(request, null, handler)
-        }
+        config.zoom = clamped
+        handler.post { reissueRepeating(config) }
         return clamped
     }
 
@@ -242,6 +292,328 @@ class StreamController(
 
     fun hdrEnabled(): Boolean = current?.hdr ?: false
 
+    // ------------------------------------------------------------------------------ exposure
+
+    /** Applies exposure compensation in EV; returns the value the range allows. */
+    fun setExposureCompensation(ev: Float): Float? {
+        val config = current ?: return null
+        val camera = config.camera
+        val range = camera.evRange ?: return null
+        if (camera.evStep <= 0f) return null
+        val index = Math.round(ev / camera.evStep).coerceIn(range.lower, range.upper)
+        config.evIndex = index
+        config.manualIso = null
+        config.manualShutterNs = null
+        handler.post { reissueRepeating(config) }
+        return index * camera.evStep
+    }
+
+    fun setExposureLock(lock: Boolean): Boolean? {
+        val config = current ?: return null
+        config.aeLock = lock
+        handler.post { reissueRepeating(config) }
+        return lock
+    }
+
+    /** Manual exposure (ISO + shutter). Returns null when the camera has no MANUAL_SENSOR. */
+    fun setManualExposure(iso: Int?, shutterNs: Long?): Boolean? {
+        val config = current ?: return null
+        if (!config.camera.manualExposure) return null
+        val isoRange = config.camera.isoRange
+        val shutterRange = config.camera.shutterRange
+        if (iso == null && shutterNs == null) return null
+        val clampedIso = iso?.let { value ->
+            isoRange?.let { value.coerceIn(it.lower, it.upper) } ?: value
+        }
+        val clampedShutter = shutterNs?.let { value ->
+            shutterRange?.let { value.coerceIn(it.lower, it.upper) } ?: value
+        }
+        config.manualIso = clampedIso ?: config.manualIso
+        config.manualShutterNs = clampedShutter ?: config.manualShutterNs
+        if (config.manualIso != null && config.manualShutterNs != null) {
+            config.aeLock = false
+            handler.post { reissueRepeating(config) }
+        }
+        return true
+    }
+
+    fun exposureAuto(): Boolean {
+        val config = current ?: return false
+        config.manualIso = null
+        config.manualShutterNs = null
+        config.evIndex = 0
+        config.aeLock = false
+        handler.post { reissueRepeating(config) }
+        return true
+    }
+
+    fun setMeteringMode(mode: MeteringMode, x: Double? = null, y: Double? = null): Boolean {
+        val config = current ?: return false
+        config.meteringMode = mode
+        handler.post {
+            config.aeRegion = when (mode) {
+                MeteringMode.SCENE -> null
+                MeteringMode.POINT -> if (x != null && y != null) {
+                    meteringRegion(config, x, y)
+                } else {
+                    config.focusRegion ?: meteringRegion(config, 0.5, 0.5)
+                }
+                MeteringMode.HIGHLIGHT -> brightestRegion(config) ?: config.aeRegion
+            }
+            reissueRepeating(config)
+        }
+        if (mode == MeteringMode.HIGHLIGHT) scheduleHighlightRefresh() else highlightScheduled = false
+        return true
+    }
+
+    fun meteringMode(): MeteringMode? = current?.meteringMode
+
+    fun focusLocked(): Boolean = current?.focusLocked ?: false
+
+    fun focusLockPolicy(): FocusLockPolicy? = current?.lockPolicy
+
+    /** Sets the implicit-lock policy (`implicit`, `always`, `off`). */
+    fun setFocusLockPolicy(policy: FocusLockPolicy) {
+        val config = current ?: return
+        config.lockPolicy = policy
+        if (policy == FocusLockPolicy.OFF) setFocusLock(false)
+    }
+
+    /** Explicit focus lock: freeze the lens where it is, or resume the AF loop. */
+    fun setFocusLock(on: Boolean): Boolean {
+        val config = current ?: return on
+        if (on) {
+            val distance = if (lastLensDistance > 0f) {
+                lastLensDistance
+            } else {
+                config.manualFocus ?: config.camera.minFocusDistance
+            }
+            lockFocusAtCurrentLens(config, distance)
+        } else {
+            config.pendingLock = false
+            config.focusLocked = false
+            config.manualFocus = null
+            handler.post { reissueRepeating(config) }
+        }
+        return on
+    }
+
+    /** Freezes AF at [distance] (diopters) so later frames cannot re-focus. */
+    private fun lockFocusAtCurrentLens(config: ActiveConfig, distance: Float) {
+        val max = config.camera.minFocusDistance
+        if (max <= 0f) return
+        val clamped = distance.coerceIn(0.001f, max)
+        config.pendingLock = false
+        config.focusLocked = true
+        config.manualFocus = clamped
+        config.lockReference = regionStats(config)
+        Log.i(TAG, "focus locked at $clamped dpt")
+        if (config.lockPolicy == FocusLockPolicy.IMPLICIT) scheduleSubjectWatch(config)
+        handler.post { reissueRepeating(config) }
+    }
+
+    @Volatile
+    private var highlightScheduled = false
+
+    /** Re-evaluates the brightest area every couple of seconds while highlight metering is on. */
+    private fun scheduleHighlightRefresh() {
+        if (highlightScheduled) return
+        highlightScheduled = true
+        val tick = object : Runnable {
+            override fun run() {
+                val config = current
+                if (config == null || config.meteringMode != MeteringMode.HIGHLIGHT || released) {
+                    highlightScheduled = false
+                    return
+                }
+                handler.post {
+                    config.aeRegion = brightestRegion(config) ?: config.aeRegion
+                    reissueRepeating(config)
+                }
+                handler.postDelayed(this, HIGHLIGHT_REFRESH_MS)
+            }
+        }
+        handler.postDelayed(tick, HIGHLIGHT_REFRESH_MS)
+    }
+
+    @Volatile
+    private var subjectWatchScheduled = false
+
+    /** Watches the locked region; resumes auto focus when the subject appears to have left. */
+    private fun scheduleSubjectWatch(config: ActiveConfig) {
+        if (subjectWatchScheduled) return
+        subjectWatchScheduled = true
+        val tick = object : Runnable {
+            override fun run() {
+                val active = current
+                if (active == null || !active.focusLocked ||
+                    active.lockPolicy != FocusLockPolicy.IMPLICIT || released
+                ) {
+                    subjectWatchScheduled = false
+                    return
+                }
+                val reference = active.lockReference
+                val now = regionStats(active)
+                if (reference != null && now != null &&
+                    (kotlin.math.abs((now.regionMean - now.frameMean) -
+                        (reference.regionMean - reference.frameMean)) > SUBJECT_LUMA_SHIFT ||
+                        (reference.regionStd > 16f && now.regionStd < reference.regionStd * 0.35f))
+                ) {
+                    Log.i(
+                        TAG,
+                        "locked subject changed (luma ${reference.regionMean}->${now.regionMean}, " +
+                            "std ${reference.regionStd}->${now.regionStd}); resuming auto focus",
+                    )
+                    active.pendingLock = false
+                    active.focusLocked = false
+                    active.manualFocus = null
+                    active.lockReference = null
+                    handler.post { reissueRepeating(active) }
+                    subjectWatchScheduled = false
+                    return
+                }
+                handler.postDelayed(this, SUBJECT_WATCH_MS)
+            }
+        }
+        handler.postDelayed(tick, SUBJECT_WATCH_MS)
+    }
+
+    /** Mean/std luma of the locked region and of the whole downscaled frame. */
+    private fun regionStats(config: ActiveConfig): RegionStats? {
+        val jpeg = hub.latest() ?: return null
+        val region = config.focusRegion ?: return null
+        return try {
+            val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = 16 }
+            val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options)
+                ?: return null
+            val active = config.camera.activeArray
+            // Region is in sensor coordinates; convert its centre back to image coordinates.
+            val cx = (region.rect.centerX() - active.left).toDouble() / active.width()
+            val cy = (region.rect.centerY() - active.top).toDouble() / active.height()
+            val (nx, ny) = when (config.rotation) {
+                90 -> (1.0 - cy) to cx
+                180 -> (1.0 - cx) to (1.0 - cy)
+                270 -> cy to (1.0 - cx)
+                else -> cx to cy
+            }
+            val halfW = (region.rect.width().toFloat() / active.width() * bitmap.width / 2)
+                .coerceAtLeast(2f)
+            val halfH = (region.rect.height().toFloat() / active.height() * bitmap.height / 2)
+                .coerceAtLeast(2f)
+            val x0 = ((nx * bitmap.width) - halfW).toInt().coerceIn(0, bitmap.width - 1)
+            val x1 = ((nx * bitmap.width) + halfW).toInt().coerceIn(x0 + 1, bitmap.width)
+            val y0 = ((ny * bitmap.height) - halfH).toInt().coerceIn(0, bitmap.height - 1)
+            val y1 = ((ny * bitmap.height) + halfH).toInt().coerceIn(y0 + 1, bitmap.height)
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            bitmap.recycle()
+            fun luma(index: Int): Float {
+                val argb = pixels[index]
+                return ((argb shr 16 and 0xFF) * 299 + (argb shr 8 and 0xFF) * 587 +
+                    (argb and 0xFF) * 114) / 1000f
+            }
+            var regionSum = 0f
+            var regionSq = 0f
+            var regionCount = 0
+            for (y in y0 until y1) {
+                val base = y * bitmap.width
+                for (x in x0 until x1) {
+                    val l = luma(base + x)
+                    regionSum += l
+                    regionSq += l * l
+                    regionCount++
+                }
+            }
+            var frameSum = 0f
+            for (i in pixels.indices) frameSum += luma(i)
+            val regionMean = if (regionCount > 0) regionSum / regionCount else 0f
+            val regionVar = if (regionCount > 0) {
+                (regionSq / regionCount - regionMean * regionMean).coerceAtLeast(0f)
+            } else {
+                0f
+            }
+            RegionStats(
+                regionMean = regionMean,
+                regionStd = kotlin.math.sqrt(regionVar),
+                frameMean = frameSum / pixels.size,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "region stats failed: ${e.message}")
+            null
+        }
+    }
+
+    /** Downscales the latest JPEG and returns the metering rect over the brightest cell. */
+    private fun brightestRegion(config: ActiveConfig): MeteringRectangle? {
+        val jpeg = hub.latest() ?: return null
+        return try {
+            val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = 16 }
+            val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options)
+                ?: return null
+            val cols = 16
+            val rows = 16
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            bitmap.recycle()
+            var bestSum = -1L
+            var bestCol = cols / 2
+            var bestRow = rows / 2
+            for (row in 0 until rows) {
+                for (col in 0 until cols) {
+                    val x0 = col * bitmap.width / cols
+                    val x1 = (col + 1) * bitmap.width / cols
+                    val y0 = row * bitmap.height / rows
+                    val y1 = (row + 1) * bitmap.height / rows
+                    var sum = 0L
+                    var count = 0
+                    for (py in y0 until y1) {
+                        val base = py * bitmap.width
+                        for (px in x0 until x1) {
+                            val argb = pixels[base + px]
+                            sum += ((argb shr 16 and 0xFF) * 299 + (argb shr 8 and 0xFF) * 587 +
+                                (argb and 0xFF) * 114) / 1000
+                            count++
+                        }
+                    }
+                    if (count > 0) {
+                        val mean = sum / count
+                        if (mean > bestSum) {
+                            bestSum = mean
+                            bestCol = col
+                            bestRow = row
+                        }
+                    }
+                }
+            }
+            val nx = (bestCol + 0.5) / cols
+            val ny = (bestRow + 0.5) / rows
+            meteringRegion(config, nx, ny)
+        } catch (e: Exception) {
+            Log.w(TAG, "highlight metering failed: ${e.message}")
+            null
+        }
+    }
+
+    fun exposureState(): Map<String, Any?> {
+        val config = current ?: return emptyMap()
+        return mapOf(
+            "ev" to config.evIndex * config.camera.evStep,
+            "ev_index" to config.evIndex,
+            "lock" to config.aeLock,
+            "iso" to config.manualIso,
+            "shutter_ns" to config.manualShutterNs,
+            "manual" to (config.manualIso != null && config.manualShutterNs != null),
+        )
+    }
+
+    private fun reissueRepeating(config: ActiveConfig) {
+        val dev = device ?: return
+        val ses = session ?: return
+        buildRepeatingRequest(dev, config)?.let {
+            runCatching { ses.setRepeatingRequest(it, focusTrace, handler) }
+        }
+    }
+
     fun manualFocus(): Float? = current?.manualFocus
 
     /** Manual focus by distance (diopters, 0 = infinity); null when the camera has a fixed lens. */
@@ -250,14 +622,9 @@ class StreamController(
         val max = config.camera.minFocusDistance
         if (max <= 0f) return null
         val clamped = diopters.coerceIn(0f, max)
-        handler.post {
-            config.manualFocus = clamped
-            config.focusRegion = null
-            val dev = device ?: return@post
-            val ses = session ?: return@post
-            val request = buildRepeatingRequest(dev, config) ?: return@post
-            runCatching { ses.setRepeatingRequest(request, null, handler) }
-        }
+        config.manualFocus = clamped
+        config.focusRegion = null
+        handler.post { reissueRepeating(config) }
         return clamped
     }
 
@@ -265,13 +632,8 @@ class StreamController(
     fun setHdr(enabled: Boolean): Boolean? {
         val config = current ?: return null
         if (config.camera.hdrMechanism == null) return null
-        handler.post {
-            config.hdr = enabled
-            val dev = device ?: return@post
-            val ses = session ?: return@post
-            val request = buildRepeatingRequest(dev, config) ?: return@post
-            runCatching { ses.setRepeatingRequest(request, null, handler) }
-        }
+        config.hdr = enabled
+        handler.post { reissueRepeating(config) }
         return enabled
     }
 
@@ -433,8 +795,27 @@ class StreamController(
             config.camera.aeRangeFor(config.fps)?.let {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
+            // Exposure: manual ISO/shutter wins, otherwise the AE loop with compensation/lock.
+            val iso = config.manualIso
+            val shutter = config.manualShutterNs
+            if (iso != null && shutter != null && config.camera.manualExposure) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shutter)
+                builder.set(
+                    CaptureRequest.SENSOR_FRAME_DURATION,
+                    maxOf(shutter, 1_000_000_000L / config.fps.coerceAtLeast(1)),
+                )
+            } else {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                if (config.camera.evRange != null) {
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, config.evIndex)
+                }
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, config.aeLock)
+            }
             val manual = config.manualFocus
             val region = config.focusRegion
+            config.aeRegion?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
             if (manual != null && config.camera.minFocusDistance > 0f) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manual)
@@ -680,6 +1061,15 @@ class StreamController(
         val target = reader?.surface ?: return
         val region = meteringRegion(config, normalizedX, normalizedY) ?: return
         config.focusRegion = region
+        if (config.meteringMode == MeteringMode.POINT) config.aeRegion = region
+        // An explicit pick locks: freeze the lens as soon as AF settles (or after a timeout).
+        config.focusLocked = false
+        config.pendingLock = config.camera.autoFocus
+        if (config.camera.autoFocus) {
+            handler.postDelayed({
+                if (config.pendingLock) lockFocusAtCurrentLens(config, lastLensDistance)
+            }, FOCUS_LOCK_TIMEOUT_MS)
+        }
         try {
             // Lock the repeating request onto the tapped region first, then fire a single scan.
             buildRepeatingRequest(dev, config)?.let { ses.setRepeatingRequest(it, focusTrace, handler) }
@@ -755,5 +1145,9 @@ class StreamController(
         const val JPEG_QUALITY = 85
         const val BUFFER_COUNT = 2
         const val METERING_FRACTION = 0.12
+        const val HIGHLIGHT_REFRESH_MS = 2000L
+        const val FOCUS_LOCK_TIMEOUT_MS = 2500L
+        const val SUBJECT_WATCH_MS = 2000L
+        const val SUBJECT_LUMA_SHIFT = 35f
     }
 }

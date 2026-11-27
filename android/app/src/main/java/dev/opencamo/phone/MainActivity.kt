@@ -28,6 +28,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import dev.opencamo.phone.camera.CameraDescriptor
 import dev.opencamo.phone.camera.CameraRepository
+import dev.opencamo.phone.camera.MeteringMode
 import dev.opencamo.phone.camera.StreamController
 import dev.opencamo.phone.server.OpencamoServer
 import dev.opencamo.phone.ui.AspectFrameLayout
@@ -53,6 +54,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusSeek: SeekBar
     private lateinit var focusDistanceText: TextView
     private lateinit var autoFocusButton: Button
+    private lateinit var exposureSeek: SeekBar
+    private lateinit var exposureText: TextView
+    private lateinit var exposureAutoButton: Button
+    private lateinit var meteringSpinner: Spinner
+    private lateinit var focusLockButton: Button
+    private var evLower = 0
+    private var evStep = 0f
 
     private val repository by lazy { CameraRepository(this) }
     private val enumerationExecutor =
@@ -113,6 +121,30 @@ class MainActivity : AppCompatActivity() {
         focusSeek = findViewById(R.id.seek_focus)
         focusDistanceText = findViewById(R.id.text_focus_distance)
         autoFocusButton = findViewById(R.id.button_autofocus)
+        exposureSeek = findViewById(R.id.seek_exposure)
+        exposureText = findViewById(R.id.text_exposure)
+        exposureAutoButton = findViewById(R.id.button_exposure_auto)
+        focusLockButton = findViewById(R.id.button_focus_lock)
+        meteringSpinner = findViewById(R.id.spinner_metering)
+        meteringSpinner.adapter = spinnerAdapter(listOf("Point (focus point)", "Whole scene", "Highlights"))
+        meteringSpinner.setSelection(0, false)
+        meteringSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                val mode = when (position) {
+                    1 -> MeteringMode.SCENE
+                    2 -> MeteringMode.HIGHLIGHT
+                    else -> MeteringMode.POINT
+                }
+                controller?.setMeteringMode(mode)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
 
         addressText.text = serverAddress()
         toggleButton.setOnClickListener { onToggleClicked() }
@@ -183,13 +215,40 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(bar: SeekBar) = Unit
             override fun onStopTrackingTouch(bar: SeekBar) = Unit
         })
+        focusLockButton.setOnClickListener {
+            val active = controller ?: return@setOnClickListener
+            val lock = !active.focusLocked()
+            active.setFocusLock(lock)
+            if (lock) active.setFocusLockPolicy(dev.opencamo.phone.camera.FocusLockPolicy.ALWAYS)
+            focusLockButton.setText(if (lock) R.string.unlock_focus else R.string.lock_focus)
+        }
         autoFocusButton.setOnClickListener {
             controller?.focusAuto()
+            controller?.setFocusLockPolicy(dev.opencamo.phone.camera.FocusLockPolicy.IMPLICIT)
             focusSeek.progress = 0
             focusDistanceText.setText(R.string.focus_distance_auto)
+            focusLockButton.setText(R.string.lock_focus)
         }
         focusSeek.isEnabled = false
         autoFocusButton.isEnabled = false
+        exposureSeek.isEnabled = false
+        exposureAutoButton.isEnabled = false
+        exposureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val index = evLower + progress
+                val applied = controller?.setExposureCompensation(index * evStep) ?: return
+                exposureText.text = getString(R.string.exposure_value, applied)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        exposureAutoButton.setOnClickListener {
+            controller?.exposureAuto()
+            exposureSeek.progress = -evLower
+            exposureText.setText(R.string.exposure_auto_label)
+        }
 
         // The camera list is refreshed in onResume() (also on the first launch).
     }
@@ -323,6 +382,18 @@ class MainActivity : AppCompatActivity() {
         focusSeek.isEnabled = camera.minFocusDistance > 0f
         autoFocusButton.isEnabled = camera.autoFocus
         focusDistanceText.setText(R.string.focus_distance_auto)
+        val evRange = camera.evRange
+        val exposureSupported = evRange != null && camera.evStep > 0f
+        exposureSeek.isEnabled = exposureSupported
+        exposureAutoButton.isEnabled = exposureSupported
+        if (evRange != null) {
+            evLower = evRange.lower
+            evStep = camera.evStep
+            exposureSeek.max = (evRange.upper - evRange.lower).coerceAtLeast(0)
+            exposureSeek.progress = -evRange.lower
+            exposureSeek.contentDescription = "EV ${evRange.lower * camera.evStep} .. ${evRange.upper * camera.evStep}"
+        }
+        exposureText.setText(R.string.exposure_auto_label)
 
         cameraSpinner.isEnabled = false
         resolutionSpinner.isEnabled = false
@@ -349,6 +420,24 @@ class MainActivity : AppCompatActivity() {
         fpsSpinner.isEnabled = true
         focusSeek.isEnabled = false
         autoFocusButton.isEnabled = false
+        exposureSeek.isEnabled = false
+        exposureAutoButton.isEnabled = false
+        exposureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val index = evLower + progress
+                val applied = controller?.setExposureCompensation(index * evStep) ?: return
+                exposureText.text = getString(R.string.exposure_value, applied)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        exposureAutoButton.setOnClickListener {
+            controller?.exposureAuto()
+            exposureSeek.progress = -evLower
+            exposureText.setText(R.string.exposure_auto_label)
+        }
         focusDistanceText.setText(R.string.focus_distance_auto)
         toggleButton.setText(R.string.start)
         shownFps = 0

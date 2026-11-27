@@ -153,6 +153,9 @@ class OpencamoServer(
                 PATH_FOCUS_AUTO -> handleFocusAuto(output, parseQuery(query))
                 PATH_ZOOM -> handleZoom(output, parseQuery(query))
                 PATH_HDR -> handleHdr(output, parseQuery(query))
+                PATH_EXPOSURE -> handleExposure(output, parseQuery(query))
+                PATH_EXPOSURE_AUTO -> handleExposureAuto(output, parseQuery(query))
+                PATH_METERING -> handleMetering(output, parseQuery(query))
                 PATH_STATS -> sendJson(output, STATUS_OK, buildStats())
                 else -> sendError(output, 404, "not found")
             }
@@ -209,7 +212,28 @@ class OpencamoServer(
                         .put("tap", camera.autoFocus)
                         .put("auto", camera.autoFocus)
                         .put("manual", camera.minFocusDistance > 0f)
-                        .put("max_distance", camera.minFocusDistance),
+                        .put("max_distance", camera.minFocusDistance)
+                        .put("lock", true)
+                        .put("lock_policy", "implicit"),
+                )
+                .put(
+                    "exposure",
+                    JSONObject()
+                        .put("ev_min", (camera.evRange?.lower ?: 0) * camera.evStep)
+                        .put("ev_max", (camera.evRange?.upper ?: 0) * camera.evStep)
+                        .put("ev_step", camera.evStep)
+                        .put("lock", true)
+                        .put("manual", camera.manualExposure)
+                        .put(
+                            "iso",
+                            camera.isoRange?.let { JSONArray().put(it.lower).put(it.upper) }
+                                ?: JSONObject.NULL,
+                        )
+                        .put(
+                            "shutter_ns",
+                            camera.shutterRange?.let { JSONArray().put(it.lower).put(it.upper) }
+                                ?: JSONObject.NULL,
+                        ),
                 )
             camera.zoomRange?.let {
                 json.put("zoom", JSONObject().put("min", it.lower).put("max", it.upper))
@@ -228,7 +252,8 @@ class OpencamoServer(
                     .put("grid", true)
                     .put("focus", true)
                     .put("zoom", true)
-                    .put("measured_fps", true),
+                    .put("measured_fps", true)
+                    .put("metering", JSONArray().put("point").put("scene").put("highlight")),
             )
             .put("cameras", camerasJson)
             .toString()
@@ -250,6 +275,17 @@ class OpencamoServer(
             .put("delivered", deliveredCount())
             .put("zoom", round1(streamController.activeZoom().toDouble()))
             .put("hdr", streamController.hdrEnabled())
+            .put("exposure", JSONObject(streamController.exposureState()))
+            .put(
+                "focus",
+                JSONObject()
+                    .put("locked", streamController.focusLocked())
+                    .put(
+                        "policy",
+                        streamController.focusLockPolicy()?.name?.lowercase() ?: "implicit",
+                    )
+                    .put("distance", streamController.manualFocus() ?: JSONObject.NULL),
+            )
         // The camera may be armed by /v1/config or a snapshot, not only by a stream client.
         val camera = streamController.activeCamera()
         val size = streamController.activeSize()
@@ -454,6 +490,38 @@ class OpencamoServer(
     }
 
     private fun handleFocus(output: OutputStream, query: Map<String, String>) {
+        val policy = query[PARAM_POLICY]?.let { raw ->
+            when (raw.lowercase()) {
+                "implicit", "auto" -> dev.opencamo.phone.camera.FocusLockPolicy.IMPLICIT
+                "always", "lock" -> dev.opencamo.phone.camera.FocusLockPolicy.ALWAYS
+                "off", "never" -> dev.opencamo.phone.camera.FocusLockPolicy.OFF
+                else -> null
+            }
+        }
+        val lock = query[PARAM_LOCK]?.let { it == "1" || it.equals("true", ignoreCase = true) }
+        if (policy != null || lock != null) {
+            if (streamController.activeCamera() == null) {
+                val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+                val camera = cameraRepository.query().find { it.id == cameraId }
+                    ?: run {
+                        sendError(output, 404, "unknown camera: $cameraId")
+                        return
+                    }
+                streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            }
+            policy?.let { streamController.setFocusLockPolicy(it) }
+            lock?.let { streamController.setFocusLock(it) }
+            val state = JSONObject()
+                .put("ok", true)
+                .put("locked", streamController.focusLocked())
+                .put(
+                    "policy",
+                    streamController.focusLockPolicy()?.name?.lowercase() ?: "implicit",
+                )
+                .put("distance", streamController.manualFocus() ?: JSONObject.NULL)
+            sendJson(output, STATUS_OK, state.toString())
+            return
+        }
         val distance = query[PARAM_DISTANCE]?.toFloatOrNull()
         if (distance != null) {
             handleFocusDistance(output, query, distance)
@@ -563,6 +631,110 @@ class OpencamoServer(
                 .put("max", range?.upper ?: 1f)
                 .toString(),
         )
+    }
+
+    /**
+     * Exposure: `?ev=` (auto + compensation), `?lock=1` (freeze the auto loop), or
+     * `?iso=&shutter_ns=` (manual, needs MANUAL_SENSOR). No parameters returns the current state.
+     */
+    private fun handleExposure(output: OutputStream, query: Map<String, String>) {
+        val ev = query[PARAM_EV]?.toFloatOrNull()
+        val iso = query[PARAM_ISO]?.toIntOrNull()
+        val shutterNs = query[PARAM_SHUTTER_NS]?.toLongOrNull()
+            ?: query[PARAM_SHUTTER]?.toDoubleOrNull()?.let { (it * 1_000_000_000).toLong() }
+        val lock = query[PARAM_LOCK]?.let { it == "1" || it.equals("true", ignoreCase = true) }
+        if (ev != null && (iso != null || shutterNs != null)) {
+            sendError(output, 400, "use either ev (auto) or iso/shutter_ns (manual), not both")
+            return
+        }
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        var error: String? = null
+        if (ev != null) {
+            val applied = streamController.setExposureCompensation(ev)
+            if (applied == null) error = "camera does not support exposure compensation"
+        } else if (iso != null || shutterNs != null) {
+            val applied = streamController.setManualExposure(iso, shutterNs)
+            if (applied == null) error = "camera does not support manual exposure (ISO/shutter)"
+        }
+        if (lock != null) streamController.setExposureLock(lock)
+        if (error != null) {
+            sendError(output, 400, error)
+            return
+        }
+        sendJson(output, STATUS_OK, exposureJson())
+    }
+
+    private fun handleExposureAuto(output: OutputStream, query: Map<String, String>) {
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        streamController.exposureAuto()
+        sendJson(output, STATUS_OK, exposureJson())
+    }
+
+    /** Automatic-exposure metering: point (tap/coords), scene (full frame) or highlight. */
+    private fun handleMetering(output: OutputStream, query: Map<String, String>) {
+        val mode = when (query[PARAM_MODE]?.lowercase()) {
+            "point" -> dev.opencamo.phone.camera.MeteringMode.POINT
+            "scene", "matrix" -> dev.opencamo.phone.camera.MeteringMode.SCENE
+            "highlight", "highlights", "brightest" -> dev.opencamo.phone.camera.MeteringMode.HIGHLIGHT
+            else -> {
+                sendError(output, 400, "mode must be point, scene or highlight")
+                return
+            }
+        }
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        val x = query[PARAM_X]?.toDoubleOrNull()
+        val y = query[PARAM_Y]?.toDoubleOrNull()
+        if ((x == null) != (y == null)) {
+            sendError(output, 400, "x and y must be given together")
+            return
+        }
+        streamController.setMeteringMode(mode, x, y)
+        val state = JSONObject(streamController.exposureState())
+        state.put("ok", true)
+        state.put("mode", mode.name.lowercase())
+        sendJson(output, STATUS_OK, state.toString())
+    }
+
+    private fun exposureJson(): String {
+        val camera = streamController.activeCamera()
+        val state = JSONObject(streamController.exposureState())
+        state.put("ok", true)
+        camera?.let {
+            state.put("camera", it.id)
+            state.put("ev_min", (it.evRange?.lower ?: 0) * it.evStep)
+            state.put("ev_max", (it.evRange?.upper ?: 0) * it.evStep)
+            state.put("ev_step", it.evStep)
+            state.put("manual_supported", it.manualExposure)
+            it.isoRange?.let { iso -> state.put("iso_range", JSONArray().put(iso.lower).put(iso.upper)) }
+            it.shutterRange?.let { sh ->
+                state.put("shutter_ns_range", JSONArray().put(sh.lower).put(sh.upper))
+            }
+        }
+        return state.toString()
     }
 
     private fun handleHdr(output: OutputStream, query: Map<String, String>) {
@@ -719,6 +891,9 @@ class OpencamoServer(
         private const val PATH_FOCUS_AUTO = "/v1/focus/auto"
         private const val PATH_ZOOM = "/v1/zoom"
         private const val PATH_HDR = "/v1/hdr"
+        private const val PATH_EXPOSURE = "/v1/exposure"
+        private const val PATH_EXPOSURE_AUTO = "/v1/exposure/auto"
+        private const val PATH_METERING = "/v1/metering"
         private const val PATH_STATS = "/v1/stats"
         private const val PATH_PING = "/v1/ping"
 
@@ -733,6 +908,13 @@ class OpencamoServer(
         private const val PARAM_RATIO = "ratio"
         private const val PARAM_ON = "on"
         private const val PARAM_DISTANCE = "distance"
+        private const val PARAM_EV = "ev"
+        private const val PARAM_ISO = "iso"
+        private const val PARAM_SHUTTER_NS = "shutter_ns"
+        private const val PARAM_SHUTTER = "shutter"
+        private const val PARAM_LOCK = "lock"
+        private const val PARAM_MODE = "mode"
+        private const val PARAM_POLICY = "policy"
 
         private const val DEFAULT_CAMERA_ID = "back"
         private const val DEFAULT_FPS = 30

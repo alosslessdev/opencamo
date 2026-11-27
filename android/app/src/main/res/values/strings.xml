@@ -11,6 +11,12 @@
     <string name="focus_hint">Tap the preview to focus and meter exposure there.</string>
     <string name="focus_distance_auto">Focus: auto (tap preview to focus)</string>
     <string name="auto_focus">Auto</string>
+    <string name="auto">Auto</string>
+    <string name="lock_focus">Lock focus</string>
+    <string name="unlock_focus">Unlock</string>
+    <string name="exposure_auto_label">Exposure: auto</string>
+    <string name="exposure_value">Exposure: %1$+.1f EV</string>
+    <string name="metering_label">Auto-exposure metering</string>
     <string name="focus_distance_value">Focus: %1$.2f dpt (≈ %2$s)</string>
     <string name="focus_distance_infinity">Focus: infinity</string>
     <string name="start_to_focus">Start the server to enable the live preview and tap-to-focus.</string>

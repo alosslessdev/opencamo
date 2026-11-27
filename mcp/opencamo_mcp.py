@@ -174,6 +174,26 @@ def select_camera(camera: str = "back", width: int = 0, height: int = 0, fps: in
     )
 
 
+@server.tool(
+    description=(
+        "Freeze the lens where it is (on=true) or resume autofocus. Explicit focus picks lock "
+        "implicitly; use focus_policy to change that."
+    )
+)
+def focus_lock(on: bool) -> dict:
+    return _json("/v1/focus", {"lock": "1" if on else "0"})
+
+
+@server.tool(
+    description=(
+        "Focus lock policy: 'implicit' (lock after a pick, release when the subject leaves), "
+        "'always' (stay locked) or 'off' (never lock)."
+    )
+)
+def focus_policy(policy: str) -> dict:
+    return _json("/v1/focus", {"policy": policy})
+
+
 @server.tool(description="Restore continuous autofocus and auto exposure.")
 def focus_auto() -> dict:
     return _json("/v1/focus/auto")
@@ -182,6 +202,46 @@ def focus_auto() -> dict:
 @server.tool(description="Set zoom ratio; below 1.0 switches to the ultra-wide sensor when supported.")
 def zoom(ratio: float) -> dict:
     return _json("/v1/zoom", {"ratio": ratio})
+
+
+@server.tool(
+    description=(
+        "Exposure compensation in EV (auto exposure stays on). Range/step come from "
+        "list_cameras -> exposure. Negative darkens, positive brightens."
+    )
+)
+def exposure(ev: float) -> dict:
+    return _json("/v1/exposure", {"ev": ev})
+
+
+@server.tool(
+    description=(
+        "Manual exposure: ISO and shutter in nanoseconds (needs MANUAL_SENSOR; "
+        "list_cameras -> exposure.manual / iso / shutter_ns)."
+    )
+)
+def exposure_manual(iso: int, shutter_ns: int) -> dict:
+    return _json("/v1/exposure", {"iso": iso, "shutter_ns": shutter_ns})
+
+
+@server.tool(
+    description=(
+        "Auto-exposure metering: 'point' (at x,y if given, else the focus point), "
+        "'scene' (full frame) or 'highlight' (meter on the brightest area)."
+    )
+)
+def metering(mode: str, x: float | None = None, y: float | None = None) -> dict:
+    return _json("/v1/metering", {"mode": mode, "x": x, "y": y})
+
+
+@server.tool(description="Freeze or resume the auto exposure loop (AE lock).")
+def exposure_lock(on: bool) -> dict:
+    return _json("/v1/exposure", {"lock": "1" if on else "0"})
+
+
+@server.tool(description="Back to full auto exposure (clears EV bias, AE lock and manual ISO/shutter).")
+def exposure_auto() -> dict:
+    return _json("/v1/exposure/auto")
 
 
 @server.tool(description="Enable or disable HDR (SCENE_MODE_HDR, or the HAL's vendor HDR key).")

@@ -48,9 +48,16 @@ standard library. It runs over stdio, so an MCP client spawns it:
 | `focus_distance(diopters)` | manual focus, `0` = infinity, larger = closer |
 | `focus_distance_meters(meters)` | same, expressed in metres |
 | `focus_position(percent)` | 0 = infinity … 100 = closest, mapped to the lens range |
+| `focus_lock(on)` | freeze the lens now / resume AF |
+| `focus_policy(implicit\|always\|off)` | whether explicit picks lock (default implicit, auto-releases) |
 | `focus_auto()` | back to continuous AF |
 | `zoom(ratio)` | sensor zoom; `< 1` selects the ultra-wide where exposed |
 | `hdr(on)` | SCENE_MODE_HDR (or the HAL's vendor HDR key) |
+| `exposure(ev)` | exposure compensation, auto loop stays on |
+| `exposure_manual(iso, shutter_ns)` | manual ISO + shutter (MANUAL_SENSOR) |
+| `exposure_lock(on)` | AE lock |
+| `exposure_auto()` | clear EV bias, AE lock and manual exposure |
+| `metering(mode, x, y)` | `point` / `scene` / `highlight` automatic metering |
 | `status()` | active config, measured fps, clients, zoom/HDR state |
 
 Recommended loop for a VLM: `select_camera` (optional) → `snapshot(grid=true)` → read the axis
