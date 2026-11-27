@@ -881,7 +881,7 @@ class OpencamoServer(
         private const val STATUS_OK = "200 OK"
         private const val PROTOCOL_VERSION = 1
         private const val APP_ID = "opencamo"
-        private const val APP_VERSION = "0.2.0"
+        private const val APP_VERSION = "0.3.0"
 
         private const val PATH_CAPABILITIES = "/v1/capabilities"
         private const val PATH_STREAM = "/v1/stream"
