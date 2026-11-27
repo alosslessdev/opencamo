@@ -82,10 +82,16 @@ screen; stopping the server clears the flag and lets the device sleep again.
   The requested size is used exactly; nothing is rescaled.
 - `measured_fps` per resolution is a one-second EWMA of frames actually delivered, not the
   advertised AE range.
-- 108 MP / "ultra high pixel": the stock camera enables that mode only when the camera's capture
-  sizes include `11712x8784` or `12000x9000` (`ConstantValue.CAMERA_RESOLUTION_108M` in
-  `HnCamera2/base-master.apk`). On the MTN-NX3 every rear sensor reports a 4000x3000 pixel array
-  and no high-resolution sizes, so no third-party Camera2 app can produce a 108 MP frame.
+- 108 MP / "ultra high pixel": the main sensor really is 108 MP
+  (`SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION = 12000x9000`) and the stock app writes
+  9000x12000 JPEGs, but Camera2 does not expose that stream to third-party apps on this unit:
+  `SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION` is null, no
+  `ULTRA_HIGH_RESOLUTION_SENSOR`/`REMOSAIC_REPROCESSING` capability is advertised, and
+  `SCALER_MANDATORY_MAXIMUM_RESOLUTION_STREAM_COMBINATIONS` is empty. Configuring an
+  `ImageReader` at 12000x9000 makes the HAL fail the session
+  (`CameraDevice.StateCallback` error 4) — verified on the MTN-NX3. The stock camera reaches it
+  through Honor's own camera service/pipeline files (`com.hihonor.camera2.impl.cameraservice.*`),
+  which a normal app cannot call.
 
 ## Preview, focus and HDR
 

@@ -94,13 +94,26 @@ def list_cameras() -> dict:
 @server.tool(
     description=(
         "Grab a single frame. grid=true overlays labelled 0..1 axes so you can pick "
-        "focus coordinates from the image."
+        "focus coordinates from the image. width/height (0 = camera default) choose the "
+        "capture size; max_width caps the returned long edge (0 = native)."
     )
 )
-def snapshot(camera: str = "back", grid: bool = True, max_width: int = 960) -> list:
+def snapshot(
+    camera: str = "back",
+    grid: bool = True,
+    max_width: int = 960,
+    width: int = 0,
+    height: int = 0,
+) -> list:
     body, _ = _request(
         "/v1/snapshot",
-        {"camera": camera, "grid": "1" if grid else "0", "max": max_width},
+        {
+            "camera": camera,
+            "grid": "1" if grid else "0",
+            "max": max_width,
+            "width": width or None,
+            "height": height or None,
+        },
     )
     hint = (
         "Coordinates are normalized: x grows right, y grows down, both 0..1, "
@@ -128,6 +141,37 @@ def focus_distance(diopters: float) -> dict:
 def focus_distance_meters(meters: float) -> dict:
     diopters = 0.0 if meters <= 0 else 1.0 / meters
     return _json("/v1/focus", {"distance": diopters})
+
+
+@server.tool(
+    description=(
+        "LLM-friendly manual focus: percent of the lens range, 0 = infinity, 100 = closest. "
+        "Converted to diopters using the camera's advertised max_distance."
+    )
+)
+def focus_position(percent: float, camera: str = "back") -> dict:
+    caps = _json("/v1/capabilities")
+    entry = next((c for c in caps.get("cameras", []) if c["id"] == camera), None)
+    if not entry:
+        return {"error": f"unknown camera: {camera}"}
+    max_distance = float(entry.get("focus", {}).get("max_distance") or 0.0)
+    if max_distance <= 0:
+        return {"error": f"{camera} has a fixed lens; manual focus is unavailable"}
+    diopters = max(0.0, min(100.0, percent)) / 100.0 * max_distance
+    return _json("/v1/focus", {"distance": diopters})
+
+
+@server.tool(description="Select camera/resolution/fps without streaming (pre-arm the sensor).")
+def select_camera(camera: str = "back", width: int = 0, height: int = 0, fps: int = 0) -> dict:
+    return _json(
+        "/v1/config",
+        {
+            "camera": camera,
+            "width": width or None,
+            "height": height or None,
+            "fps": fps or None,
+        },
+    )
 
 
 @server.tool(description="Restore continuous autofocus and auto exposure.")

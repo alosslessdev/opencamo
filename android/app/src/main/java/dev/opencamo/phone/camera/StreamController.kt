@@ -33,8 +33,8 @@ import kotlin.math.min
  */
 class FrameHub {
 
-    /** A published frame and the monotonic sequence number it was published at. */
-    class Frame(val data: ByteArray, val sequence: Long)
+    /** A published frame, its monotonic sequence number and the configuration epoch it belongs to. */
+    class Frame(val data: ByteArray, val sequence: Long, val epoch: Long)
 
     private val lock = ReentrantLock()
     private val frameAvailable = lock.newCondition()
@@ -47,36 +47,25 @@ class FrameHub {
 
     fun latest(): ByteArray? = lock.withLock { latest?.data }
 
-    fun publish(frame: ByteArray) {
+    fun publish(frame: ByteArray, epoch: Long) {
         lock.withLock {
-            latest = Frame(frame, ++published)
+            latest = Frame(frame, ++published, epoch)
             frameAvailable.signalAll()
         }
     }
 
     /**
-     * Waits for the newest frame published after [afterSequence] and returns it, or null when the
-     * thread is interrupted.
+     * Waits for a frame newer than [afterSequence] (and produced by a configuration at least
+     * [minEpoch]) for at most [timeoutMs] milliseconds.
      */
-    fun awaitNext(afterSequence: Long): Frame? = lock.withLock {
-        try {
-            while (!Thread.currentThread().isInterrupted &&
-                (latest?.sequence ?: 0L) <= afterSequence
-            ) {
-                frameAvailable.await(WAIT_POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return null
-        }
-        if (Thread.currentThread().isInterrupted) null else latest
-    }
-
-    /** Waits for a frame newer than [afterSequence] for at most [timeoutMs] milliseconds. */
-    fun awaitNext(afterSequence: Long, timeoutMs: Long): Frame? = lock.withLock {
+    fun awaitNext(
+        afterSequence: Long,
+        timeoutMs: Long,
+        minEpoch: Long = 0L,
+    ): Frame? = lock.withLock {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000
         try {
-            while (!Thread.currentThread().isInterrupted && (latest?.sequence ?: 0L) <= afterSequence) {
+            while (!Thread.currentThread().isInterrupted && !isNewer(latest, afterSequence, minEpoch)) {
                 val remaining = deadline - System.nanoTime()
                 if (remaining <= 0) return null
                 frameAvailable.awaitNanos(remaining)
@@ -87,6 +76,9 @@ class FrameHub {
         }
         if (Thread.currentThread().isInterrupted) null else latest
     }
+
+    private fun isNewer(frame: Frame?, afterSequence: Long, minEpoch: Long): Boolean =
+        frame != null && frame.sequence > afterSequence && frame.epoch >= minEpoch
 
     fun clear() {
         lock.withLock { latest = null }
@@ -131,6 +123,24 @@ class StreamController(
     var lastError: String? = null
         private set
 
+    private var lastAfState = -1
+    private var lastLensDistance = -1f
+    private val focusTrace = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: android.hardware.camera2.TotalCaptureResult,
+        ) {
+            val state = result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE) ?: return
+            val lens = result.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE) ?: return
+            if (state != lastAfState || kotlin.math.abs(lens - lastLensDistance) > 0.03f) {
+                lastAfState = state
+                lastLensDistance = lens
+                Log.i(TAG, "afState=$state lens=$lens")
+            }
+        }
+    }
+
     private val pendingImage = AtomicReference<Image?>(null)
     private val pendingEpoch = AtomicLong()
     private val encoding = AtomicBoolean(false)
@@ -146,8 +156,10 @@ class StreamController(
         val jpegOnly: Boolean = camera.sizes.none { it.width == size.width && it.height == size.height }
         var zoom: Float = 1.0f
         var hdr: Boolean = false
-        /** Manual lens position in diopters; null keeps continuous AF. */
+        /** Manual lens position in diopters; null keeps AF. */
         var manualFocus: Float? = null
+        /** Tap-to-focus metering region; when set, AF locks there instead of hunting. */
+        var focusRegion: MeteringRectangle? = null
         val key: String get() = "${camera.id}:${size.width}x${size.height}:$fps"
         val sizeKey: String get() = "${camera.id}:${size.width}x${size.height}"
     }
@@ -194,6 +206,7 @@ class StreamController(
         handler.post {
             lastError = null
             config.manualFocus = null
+            config.focusRegion = null
             val ses = session ?: return@post
             val dev = device ?: return@post
             val request = buildRepeatingRequest(dev, config) ?: return@post
@@ -218,6 +231,9 @@ class StreamController(
 
     fun activeCamera(): CameraDescriptor? = current?.camera
 
+    /** Epoch of the configuration requested by the last [configure] call. */
+    fun currentEpoch(): Long = current?.epoch ?: 0L
+
     fun activeSize(): Size? = current?.size
 
     fun activeFps(): Int? = current?.fps
@@ -236,6 +252,7 @@ class StreamController(
         val clamped = diopters.coerceIn(0f, max)
         handler.post {
             config.manualFocus = clamped
+            config.focusRegion = null
             val dev = device ?: return@post
             val ses = session ?: return@post
             val request = buildRepeatingRequest(dev, config) ?: return@post
@@ -417,9 +434,18 @@ class StreamController(
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
             val manual = config.manualFocus
+            val region = config.focusRegion
             if (manual != null && config.camera.minFocusDistance > 0f) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manual)
+            } else if (region != null) {
+                // AF_MODE_AUTO does not hunt: the lens stays where the last scan ended, so a tap
+                // is a lock instead of being immediately undone by continuous AF.
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                if (config.camera.autoFocus) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                }
             } else if (config.camera.autoFocus) {
                 builder.set(
                     CaptureRequest.CONTROL_AF_MODE,
@@ -484,7 +510,7 @@ class StreamController(
                 if (config != null && config.epoch == epoch) {
                     val jpeg = if (config.jpegOnly) readJpeg(image) else imageToJpeg(image, config.rotation)
                     if (jpeg != null) {
-                        hub.publish(jpeg)
+                        hub.publish(jpeg, config.epoch)
                         recordFrame(config)
                     }
                 }
@@ -653,7 +679,10 @@ class StreamController(
         val ses = session ?: return
         val target = reader?.surface ?: return
         val region = meteringRegion(config, normalizedX, normalizedY) ?: return
+        config.focusRegion = region
         try {
+            // Lock the repeating request onto the tapped region first, then fire a single scan.
+            buildRepeatingRequest(dev, config)?.let { ses.setRepeatingRequest(it, focusTrace, handler) }
             val builder = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(target)
             previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
@@ -678,8 +707,12 @@ class StreamController(
                     config.zoom.coerceIn(range.lower, range.upper),
                 )
             }
-            ses.capture(builder.build(), null, handler)
-            Log.i(TAG, "focus at ${"%.2f".format(normalizedX)},${"%.2f".format(normalizedY)}")
+            ses.capture(builder.build(), focusTrace, handler)
+            Log.i(
+                TAG,
+                "focus at ${"%.2f".format(normalizedX)},${"%.2f".format(normalizedY)} " +
+                    "region=$region af=${config.camera.autoFocus}",
+            )
         } catch (e: Exception) {
             Log.w(TAG, "focus failed: ${e.message}")
         }

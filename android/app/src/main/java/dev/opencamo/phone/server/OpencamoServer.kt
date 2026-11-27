@@ -147,6 +147,7 @@ class OpencamoServer(
                 PATH_CAPABILITIES -> sendJson(output, STATUS_OK, buildCapabilities())
                 PATH_PING -> sendPong(output)
                 PATH_STREAM -> handleStream(socket, output, parseQuery(query))
+                PATH_CONFIG -> handleConfig(output, parseQuery(query))
                 PATH_SNAPSHOT -> handleSnapshot(output, parseQuery(query))
                 PATH_FOCUS -> handleFocus(output, parseQuery(query))
                 PATH_FOCUS_AUTO -> handleFocusAuto(output, parseQuery(query))
@@ -244,19 +245,22 @@ class OpencamoServer(
     }
 
     private fun buildStats(): String {
-        val config = currentConfig
         val json = JSONObject()
             .put("clients", clientCount())
             .put("delivered", deliveredCount())
             .put("zoom", round1(streamController.activeZoom().toDouble()))
             .put("hdr", streamController.hdrEnabled())
-        if (config != null) {
+        // The camera may be armed by /v1/config or a snapshot, not only by a stream client.
+        val camera = streamController.activeCamera()
+        val size = streamController.activeSize()
+        if (camera != null && size != null) {
             val active = JSONObject()
-                .put("camera", config.camera.id)
-                .put("width", config.size.width)
-                .put("height", config.size.height)
-                .put("fps", config.fps)
-            streamController.measuredFps(config.camera, config.size)?.let {
+                .put("camera", camera.id)
+                .put("width", size.width)
+                .put("height", size.height)
+                .put("fps", streamController.activeFps() ?: 0)
+                .put("streaming", clientCount() > 0)
+            streamController.measuredFps(camera, size)?.let {
                 active.put("measured_fps", round1(it))
             }
             json.put("active", active)
@@ -357,8 +361,9 @@ class OpencamoServer(
         // Frames published before this session existed belong to an earlier configuration;
         // skip them so a freshly connected client never receives a stale frame.
         var cursor = hub.sequence
+        val epoch = streamController.currentEpoch()
         while (!session.socket.isClosed && !Thread.currentThread().isInterrupted) {
-            val frame = hub.awaitNext(cursor) ?: break
+            val frame = hub.awaitNext(cursor, 0, epoch) ?: break
             cursor = frame.sequence
             val partHeader = "--frame\r\n" +
                 "Content-Type: image/jpeg\r\n" +
@@ -386,6 +391,36 @@ class OpencamoServer(
 
     // -------------------------------------------------------------------------- snapshot & focus
 
+    /** Applies camera/resolution/fps without streaming, so clients (and LLM agents) can pre-arm. */
+    private fun handleConfig(output: OutputStream, query: Map<String, String>) {
+        if (clientCount() > 0) {
+            sendError(output, 409, "a stream client owns the camera; disconnect it first")
+            return
+        }
+        val cameras = cameraRepository.query()
+        val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+        val camera = cameras.find { it.id == cameraId }
+            ?: run {
+                sendError(output, 404, "unknown camera: $cameraId")
+                return
+            }
+        val size = requestedSize(camera, query) ?: camera.largestSize
+        val fps = requestedFps(camera, query)
+        streamController.configure(camera, size, fps)
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject()
+                .put("ok", true)
+                .put("camera", camera.id)
+                .put("width", size.width)
+                .put("height", size.height)
+                .put("fps", fps)
+                .put("epoch", streamController.currentEpoch())
+                .toString(),
+        )
+    }
+
     private fun handleSnapshot(output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
         val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
@@ -395,19 +430,25 @@ class OpencamoServer(
                 return
             }
 
-        // A running stream owns the camera; otherwise configure it for this snapshot.
-        if (clientCount() == 0 || streamController.activeCamera()?.camera2Id != camera.camera2Id) {
+        // Sequence before any reconfiguration: only frames newer than this count for the snapshot.
+        val startSequence = streamController.hub.sequence
+        val needsConfigure =
+            clientCount() == 0 || streamController.activeCamera()?.camera2Id != camera.camera2Id
+        if (needsConfigure) {
             val size = requestedSize(camera, query) ?: camera.largestSize
             streamController.configure(camera, size, requestedFps(camera, query))
         }
 
-        val frame = awaitFrame(SNAPSHOT_TIMEOUT_MS)
+        val frame = streamController.hub
+            .awaitNext(startSequence, SNAPSHOT_TIMEOUT_MS, streamController.currentEpoch())
+            ?.data
             ?: run {
-                sendError(output, 503, "no frame available yet")
+                sendError(output, 503, streamController.lastError ?: "no frame available yet")
                 return
             }
         val grid = query[PARAM_GRID] == "1" || query[PARAM_GRID].equals("true", ignoreCase = true)
-        val maxWidth = query[PARAM_MAX]?.toIntOrNull()?.takeIf { it > 0 } ?: DEFAULT_SNAPSHOT_MAX
+        // max=0 (or absent) keeps the native size; any positive value caps the long edge.
+        val maxWidth = query[PARAM_MAX]?.toIntOrNull() ?: DEFAULT_SNAPSHOT_MAX
         val body = SnapshotRenderer.render(frame, grid, maxWidth)
         sendBinary(output, "image/jpeg", body)
     }
@@ -558,12 +599,6 @@ class OpencamoServer(
         )
     }
 
-    private fun awaitFrame(timeoutMs: Long): ByteArray? {
-        val start = streamController.hub.sequence
-        if (start > 0) streamController.latestFrame()?.let { return it }
-        return streamController.hub.awaitNext(start, timeoutMs)?.data
-    }
-
     // ------------------------------------------------------------------------- response writes
 
     private fun sendJson(output: OutputStream, statusLine: String, body: String) {
@@ -679,6 +714,7 @@ class OpencamoServer(
         private const val PATH_CAPABILITIES = "/v1/capabilities"
         private const val PATH_STREAM = "/v1/stream"
         private const val PATH_SNAPSHOT = "/v1/snapshot"
+        private const val PATH_CONFIG = "/v1/config"
         private const val PATH_FOCUS = "/v1/focus"
         private const val PATH_FOCUS_AUTO = "/v1/focus/auto"
         private const val PATH_ZOOM = "/v1/zoom"

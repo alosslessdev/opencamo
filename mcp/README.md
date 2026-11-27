@@ -42,14 +42,17 @@ standard library. It runs over stdio, so an MCP client spawns it:
 | tool | effect |
 |---|---|
 | `list_cameras` | cameras, resolutions, `measured_fps`, zoom/focus/HDR support |
-| `snapshot(camera, grid, max_width)` | single JPEG (+ grid) as an MCP image |
+| `snapshot(camera, grid, max_width, width, height)` | single JPEG (+ grid) as an MCP image |
+| `select_camera(camera, width, height, fps)` | arm the sensor without streaming |
 | `focus(x, y)` | AF/AE metering at normalized coordinates of the snapshot |
 | `focus_distance(diopters)` | manual focus, `0` = infinity, larger = closer |
 | `focus_distance_meters(meters)` | same, expressed in metres |
+| `focus_position(percent)` | 0 = infinity … 100 = closest, mapped to the lens range |
 | `focus_auto()` | back to continuous AF |
 | `zoom(ratio)` | sensor zoom; `< 1` selects the ultra-wide where exposed |
 | `hdr(on)` | SCENE_MODE_HDR (or the HAL's vendor HDR key) |
 | `status()` | active config, measured fps, clients, zoom/HDR state |
 
-Recommended loop for a VLM: `snapshot(grid=true)` → read the axis labels → `focus(x, y)` →
-`snapshot(grid=false)` to verify.
+Recommended loop for a VLM: `select_camera` (optional) → `snapshot(grid=true)` → read the axis
+labels → `focus(x, y)` (or `focus_position(percent)` when the scene has no clear target) →
+`snapshot(grid=false)` to verify. `status` reports the armed configuration and measured fps.
