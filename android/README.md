@@ -49,6 +49,27 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Or press **Run** in Android Studio with the device connected/selected.
 
+## USB instead of Wi-Fi
+
+The phone serves plain HTTP, so a USB cable works too — no app changes, just a
+port forward (USB is noticeably faster at 1080p than 2.4 GHz Wi-Fi):
+
+```sh
+adb forward tcp:47777 tcp:47777    # host:47777 -> phone:47777
+curl http://127.0.0.1:47777/v1/ping
+curl -o out.mjpeg http://127.0.0.1:47777/v1/stream?width=1920&height=1080
+```
+
+Point the desktop app at `127.0.0.1` instead of the phone's LAN address. The
+forward disappears when the cable is unplugged or adb restarts; re-run the
+command after reconnecting.
+
+## Screen and sleeping
+
+Starting the server sets `FLAG_KEEP_SCREEN_ON` for as long as it runs, because
+the CameraX pipeline is bound to the activity lifecycle and would stop with the
+screen; stopping the server clears the flag and lets the device sleep again.
+
 ## Permissions
 
 - **CAMERA** – requested at runtime the first time you tap *Start server*.

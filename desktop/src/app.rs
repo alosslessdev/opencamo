@@ -147,9 +147,9 @@ impl App {
             texture: None,
             last_texture_upload: None,
             last_uploaded_frame: None,
+            sel_device: loopback::default_device_index(&devices),
             devices,
             scan_error,
-            sel_device: 0,
             loop_tx,
             loop_status,
             loop_written,
@@ -234,15 +234,16 @@ impl App {
     // -------------------------------------------------------------- loopback
 
     fn rescan_devices(&mut self) {
+        let previous = self.devices.get(self.sel_device).map(|d| d.path.clone());
         self.devices = loopback::scan_devices();
         self.scan_error = if self.devices.is_empty() {
             Some(NO_DEVICES_HINT.to_string())
         } else {
             None
         };
-        if self.sel_device >= self.devices.len() {
-            self.sel_device = 0;
-        }
+        self.sel_device = previous
+            .and_then(|path| self.devices.iter().position(|d| d.path == path))
+            .unwrap_or_else(|| loopback::default_device_index(&self.devices));
     }
 
     fn loopback_enable(&mut self) {

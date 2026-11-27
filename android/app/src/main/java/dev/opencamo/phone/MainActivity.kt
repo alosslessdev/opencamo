@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
+import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -201,6 +202,10 @@ class MainActivity : AppCompatActivity() {
         val size = selectedSize(camera)
         val fps = selectedFps(camera)
 
+        // The camera pipeline is bound to the activity lifecycle, so the device must not
+        // suspend while streaming: hold the screen on for as long as the server runs.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         val controller = StreamController(this, this)
         val newServer = OpencamoServer(
             port = OpencamoServer.DEFAULT_PORT,
@@ -215,6 +220,7 @@ class MainActivity : AppCompatActivity() {
             Log.e(TAG, "Server failed to start: ${e.message}")
             statusText.text =
                 "Failed to start server on port ${OpencamoServer.DEFAULT_PORT}: ${e.message}"
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.release()
             return
         }
@@ -244,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         server = null
         streamController?.release()
         streamController = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         cameraSpinner.isEnabled = true
         resolutionSpinner.isEnabled = true
         fpsSpinner.isEnabled = true

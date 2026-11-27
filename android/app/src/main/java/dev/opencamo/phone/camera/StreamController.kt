@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.hardware.camera2.CaptureRequest
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -16,15 +18,20 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.math.abs
+import kotlin.concurrent.withLock
 
 /**
  * Single-slot frame channel: [publish] overwrites the previous frame unconditionally and
@@ -32,35 +39,61 @@ import java.util.concurrent.TimeUnit
  * cannot keep up simply miss frames because they always receive the newest slot contents.
  */
 class FrameHub {
-    private var latest: ByteArray? = null
 
-    @Synchronized
-    fun publish(frame: ByteArray) {
-        latest = frame
-        notifyAll()
+    /** A published frame and the monotonic sequence number it was published at. */
+    class Frame(val data: ByteArray, val sequence: Long)
+
+    private val lock = ReentrantLock()
+    private val frameAvailable = lock.newCondition()
+    private var latest: Frame? = null
+    private var published = 0L
+    private var epoch = 0L
+
+    /** Sequence number of the most recent publish, used to skip frames older than a session. */
+    val sequence: Long
+        get() = lock.withLock { published }
+
+    /**
+     * Starts a new configuration epoch: frames analysed for an older binding are dropped from now
+     * on, so a client that just switched resolution never receives a frame from the old one.
+     */
+    fun beginEpoch(newEpoch: Long) {
+        lock.withLock {
+            epoch = newEpoch
+            latest = null
+        }
+    }
+
+    fun publish(frame: ByteArray, frameEpoch: Long) {
+        lock.withLock {
+            if (frameEpoch != epoch) return
+            latest = Frame(frame, ++published)
+            frameAvailable.signalAll()
+        }
     }
 
     /**
-     * Returns the newest frame that is not identical to [after], waiting for one to arrive.
-     * Returns null when the thread is interrupted or the hub was cleared past [after].
+     * Waits for the newest frame published after [afterSequence] and returns it, or null when the
+     * thread is interrupted. A cleared hub (e.g. during a camera rebind) simply keeps waiting, so a
+     * reconfigure never ends a session that has not received its first frame yet.
      */
-    @Synchronized
-    fun awaitNext(after: ByteArray?): ByteArray? {
+    fun awaitNext(afterSequence: Long): Frame? = lock.withLock {
         try {
-            while (latest === after && !Thread.currentThread().isInterrupted) {
-                wait(WAIT_POLL_MS)
+            while (!Thread.currentThread().isInterrupted &&
+                (latest?.sequence ?: 0L) <= afterSequence
+            ) {
+                frameAvailable.await(WAIT_POLL_MS, TimeUnit.MILLISECONDS)
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             return null
         }
-        return if (Thread.currentThread().isInterrupted) null else latest
+        if (Thread.currentThread().isInterrupted) null else latest
     }
 
     /** Drops the current frame, e.g. when the camera is reconfigured. */
-    @Synchronized
     fun clear() {
-        latest = null
+        lock.withLock { latest = null }
     }
 
     private companion object {
@@ -78,49 +111,76 @@ class StreamController(
     private val lifecycleOwner: LifecycleOwner,
 ) {
     val hub = FrameHub()
+    private val epochCounter = AtomicLong()
 
     private val appContext = context.applicationContext
     private val displayRotation: Int =
         (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
     private val analyzerExecutor: ExecutorService =
         Executors.newSingleThreadExecutor { r -> Thread(r, "opencamo-analyzer") }
-    private val bindExecutor: ExecutorService =
-        Executors.newSingleThreadExecutor { r -> Thread(r, "opencamo-bind") }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var provider: ProcessCameraProvider? = null
+    private var released = false
 
-    /** (Re)binds the camera for the given configuration. Returns immediately; runs async. */
+    /**
+     * (Re)binds the camera for the given configuration. Returns immediately; the bind itself runs
+     * on the main thread because [ProcessCameraProvider] requires it.
+     */
     fun configure(camera: CameraDescriptor, size: Size, fps: Int) {
-        try {
-            bindExecutor.execute { doConfigure(camera, size, fps) }
-        } catch (e: RejectedExecutionException) {
-            // Controller already released; nothing left to configure.
-            Log.w(TAG, "configure() after release ignored")
+        // Invalidate frames from the previous configuration before the rebind is even posted, so
+        // no stale-resolution frame can reach a client that already asked for the new one.
+        val epoch = epochCounter.incrementAndGet()
+        hub.beginEpoch(epoch)
+        mainHandler.post {
+            if (!released) doConfigure(camera, size, fps, epoch)
         }
     }
 
     /** Unbinds the camera and releases the camera provider. The controller is unusable afterwards. */
     fun release() {
-        bindExecutor.execute {
+        mainHandler.post {
+            released = true
             provider?.unbindAll()
             hub.clear()
+            analyzerExecutor.shutdown()
         }
-        bindExecutor.shutdown()
-        analyzerExecutor.shutdown()
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun doConfigure(camera: CameraDescriptor, size: Size, fps: Int) {
+    private fun doConfigure(camera: CameraDescriptor, size: Size, fps: Int, epoch: Long) {
+        val ready = provider
+        if (ready != null) {
+            bind(ready, camera, size, fps, epoch)
+            return
+        }
+        val future = ProcessCameraProvider.getInstance(appContext)
+        future.addListener({
+            try {
+                provider = future.get()
+                if (!released) bind(provider!!, camera, size, fps, epoch)
+            } catch (e: Exception) {
+                Log.e(TAG, "Camera provider unavailable", e)
+            }
+        }, ContextCompat.getMainExecutor(appContext))
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bind(
+        cameraProvider: ProcessCameraProvider,
+        camera: CameraDescriptor,
+        size: Size,
+        fps: Int,
+        epoch: Long,
+    ) {
         try {
-            val cameraProvider = provider
-                ?: ProcessCameraProvider.getInstance(appContext)
-                    .get(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    .also { provider = it }
-
             cameraProvider.unbindAll()
-            hub.clear()
 
+            // CameraX filters candidates by an aspect ratio before applying the resolution
+            // strategy, so the ratio has to match the request or a 16:9 ask silently becomes
+            // the nearest 4:3 size (e.g. 1280x720 -> 1280x960).
             val resolutionSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspectRatioStrategyFor(size))
                 .setResolutionStrategy(
                     ResolutionStrategy(
                         size,
@@ -135,7 +195,7 @@ class StreamController(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setTargetRotation(displayRotation)
                 .build()
-            imageAnalysis.setAnalyzer(analyzerExecutor, ::analyze)
+            imageAnalysis.setAnalyzer(analyzerExecutor) { proxy -> analyze(proxy, epoch) }
 
             val selector = CameraSelector.Builder()
                 .addCameraFilter { cameras ->
@@ -149,11 +209,21 @@ class StreamController(
         }
     }
 
-    private fun analyze(imageProxy: ImageProxy) {
+    /** Picks the CameraX-supported aspect ratio (4:3 or 16:9) closest to the requested size. */
+    private fun aspectRatioStrategyFor(size: Size): AspectRatioStrategy {
+        val ratio = size.width.toDouble() / size.height
+        return if (abs(ratio - RATIO_16_9) < abs(ratio - RATIO_4_3)) {
+            AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+        } else {
+            AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        }
+    }
+
+    private fun analyze(imageProxy: ImageProxy, epoch: Long) {
         try {
             val frame = encodeJpeg(imageProxy)
             if (frame != null) {
-                hub.publish(frame)
+                hub.publish(frame, epoch)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Frame dropped: ${e.message}")
@@ -183,7 +253,7 @@ class StreamController(
     private fun applyAeTargetFps(camera: Camera, descriptor: CameraDescriptor, fps: Int) {
         val range = descriptor.aeRangeFor(fps) ?: return
         val options = CaptureRequestOptions.Builder()
-            .setCaptureRequestParameter(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             .build()
         Camera2CameraControl.from(camera.cameraControl).setCaptureRequestOptions(options)
     }
@@ -191,6 +261,7 @@ class StreamController(
     private companion object {
         const val TAG = "StreamController"
         const val JPEG_QUALITY = 80
-        const val BIND_TIMEOUT_SECONDS = 10L
+        const val RATIO_4_3 = 4.0 / 3.0
+        const val RATIO_16_9 = 16.0 / 9.0
     }
 }

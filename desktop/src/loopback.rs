@@ -18,11 +18,14 @@ use parking_lot::Mutex;
 
 use crate::stream::Frame;
 
-/// A `/dev/video*` node with its QUERYCAP card name.
+/// A `/dev/video*` node with its QUERYCAP card name and whether it accepts
+/// frames (`V4L2_CAP_VIDEO_OUTPUT`, i.e. a v4l2loopback sink rather than a
+/// capture-only camera).
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub path: String,
     pub card: String,
+    pub output: bool,
 }
 
 impl DeviceInfo {
@@ -56,16 +59,26 @@ pub fn scan_devices() -> Vec<DeviceInfo> {
         .into_iter()
         .map(|i| {
             let path = format!("/dev/video{}", i);
-            let card = match v4l::Device::with_path(&path)
+            let (card, output) = match v4l::Device::with_path(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|d| d.query_caps().map_err(|e| e.to_string()))
             {
-                Ok(caps) => caps.card,
-                Err(e) => format!("<unreadable: {}>", e),
+                Ok(caps) => (
+                    caps.card,
+                    caps.capabilities
+                        .contains(v4l::capability::Flags::VIDEO_OUTPUT),
+                ),
+                Err(e) => (format!("<unreadable: {}>", e), false),
             };
-            DeviceInfo { path, card }
+            DeviceInfo { path, card, output }
         })
         .collect()
+}
+
+/// Index of the first writable device (a v4l2loopback sink), so the picker
+/// does not default to a capture-only webcam where writing is guaranteed to fail.
+pub fn default_device_index(devices: &[DeviceInfo]) -> usize {
+    devices.iter().position(|d| d.output).unwrap_or(0)
 }
 
 /// Commands sent from the UI to the loopback writer thread.
@@ -259,6 +272,9 @@ pub fn run_loopback_thread(
             .map(|s| s.width != frame.width || s.height != frame.height)
             .unwrap_or(true)
         {
+            // Release the previous handle first: v4l2loopback rejects a format
+            // change while the device is still open/streaming from the old size.
+            session = None;
             match open_session(&path, frame.width, frame.height) {
                 Ok(s) => session = Some(s),
                 Err(e) => {

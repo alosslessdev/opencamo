@@ -268,16 +268,18 @@ class OpencamoServer(
 
     private fun writeFrames(session: StreamSession, output: OutputStream) {
         val hub = streamController.hub
-        var last: ByteArray? = null
+        // Frames published before this session existed belong to an earlier configuration;
+        // skip them so a freshly connected client never receives a stale frame.
+        var cursor = hub.sequence
         while (!session.socket.isClosed && !Thread.currentThread().isInterrupted) {
-            val frame = hub.awaitNext(last) ?: break
-            last = frame
+            val frame = hub.awaitNext(cursor) ?: break
+            cursor = frame.sequence
             val partHeader = "--frame\r\n" +
                 "Content-Type: image/jpeg\r\n" +
-                "Content-Length: ${frame.size}\r\n" +
+                "Content-Length: ${frame.data.size}\r\n" +
                 "\r\n"
             output.write(partHeader.toByteArray(Charsets.US_ASCII))
-            output.write(frame)
+            output.write(frame.data)
             output.write(CRLF_BYTES)
             output.flush()
             deliveredFrames.incrementAndGet()

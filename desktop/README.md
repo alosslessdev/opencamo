@@ -33,6 +33,10 @@ sudo pacman -S v4l2loopback-dkms
 sudo modprobe v4l2loopback devices=1 card_label=opencamo exclusive_caps=1
 ```
 
+The device picker preselects the first node that advertises `V4L2_CAP_VIDEO_OUTPUT`
+(the loopback sink), not a capture-only webcam, and renegotiates the YUYV format
+when the stream resolution changes while output is enabled.
+
 Make it persistent across reboots if you like:
 
 ```sh
