@@ -136,34 +136,6 @@ class CameraRepository(private val context: Context) {
             } else {
                 null
             }
-            fun sizesOf(map: android.hardware.camera2.params.StreamConfigurationMap?): String {
-                if (map == null) return "null"
-                fun s(format: Int) = map.getOutputSizes(format)?.joinToString(",") { "${it.width}x${it.height}" } ?: "-"
-                return "yuv=" + s(ImageFormat.YUV_420_888) +
-                    " jpeg=" + s(ImageFormat.JPEG) +
-                    " priv=" + s(ImageFormat.PRIVATE) +
-                    " raw=" + s(ImageFormat.RAW_SENSOR) +
-                    " inJpeg=" + (map.getInputSizes(ImageFormat.JPEG)?.joinToString(",") ?: "-") +
-                    " inYuv=" + (map.getInputSizes(ImageFormat.YUV_420_888)?.joinToString(",") ?: "-")
-            }
-            runCatching {
-                val keys = characteristics.availableCaptureRequestKeys
-                    .map { it.name }
-                    .filter { it.contains("honor", true) || it.contains("sensor", true) || it.contains("res", true) }
-                Log.i(TAG, "camera $camera2Id vendorKeys=" + keys.joinToString(","))
-            }
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                Log.i(TAG, "camera $camera2Id maxResMap " + sizesOf(maxResMap))
-                characteristics.get(CameraCharacteristics.SCALER_MANDATORY_MAXIMUM_RESOLUTION_STREAM_COMBINATIONS)
-                    ?.forEach { combo ->
-                        val streams = combo.streamsInformation.joinToString(";") { sc ->
-                            "in=${sc.isInput} uh=${sc.isUltraHighResolution} max=${sc.isMaximumSize} " +
-                                "f=${sc.format} sizes=" +
-                                sc.availableSizes.joinToString("|") { "${it.width}x${it.height}" }
-                        }
-                        Log.i(TAG, "camera $camera2Id maxResCombo $streams")
-                    }
-            }
             val jpegSizes = (normalJpeg + highResJpeg + maxResJpeg)
                 .distinct()
                 .filter { jpeg -> sizes.none { it == jpeg } }
@@ -171,9 +143,7 @@ class CameraRepository(private val context: Context) {
             Log.i(
                 TAG,
                 "camera $camera2Id jpegOnly=" + jpegSizes.joinToString(",") { "${it.width}x${it.height}" } +
-                    " highRes=" + highResJpeg.joinToString(",") { "${it.width}x${it.height}" } +
-                    " maxResArray=" + maxResPixelArray +
-                    " maxResJpeg=" + maxResJpeg.joinToString(",") { "${it.width}x${it.height}" },
+                    " maxResArray=" + maxResPixelArray,
             )
 
             val aeRanges = (

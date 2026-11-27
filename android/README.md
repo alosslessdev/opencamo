@@ -84,14 +84,19 @@ screen; stopping the server clears the flag and lets the device sleep again.
   advertised AE range.
 - 108 MP / "ultra high pixel": the main sensor really is 108 MP
   (`SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION = 12000x9000`) and the stock app writes
-  9000x12000 JPEGs, but Camera2 does not expose that stream to third-party apps on this unit:
+  9000x12000 JPEGs, but no public Camera2 path exists on this unit:
   `SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION` is null, no
-  `ULTRA_HIGH_RESOLUTION_SENSOR`/`REMOSAIC_REPROCESSING` capability is advertised, and
-  `SCALER_MANDATORY_MAXIMUM_RESOLUTION_STREAM_COMBINATIONS` is empty. Configuring an
-  `ImageReader` at 12000x9000 makes the HAL fail the session
-  (`CameraDevice.StateCallback` error 4) — verified on the MTN-NX3. The stock camera reaches it
-  through Honor's own camera service/pipeline files (`com.hihonor.camera2.impl.cameraservice.*`),
-  which a normal app cannot call.
+  `ULTRA_HIGH_RESOLUTION_SENSOR`/`REMOSAIC_REPROCESSING` capability is advertised, the
+  normal stream map lists RAW only up to 4000x3000 (the 12000x9000 entries live in
+  `availableStreamConfigurationsMaximumResolution`), and both a JPEG/YUV and a RAW session at
+  12000x9000 fail (`onConfigureFailed` / `CameraDevice` error 4) — verified on the MTN-NX3.
+  The stock app takes a 12 MP `opaqueRaw` frame and hands it to Honor's vendor pipeline
+  (`com.hihonor.servicehost` binder + `pipeline*.json`, surfaces supplied by the service,
+  `ServiceHostSession.capture(previewServiceHost, jpegPath, json, …)`) which remosaics/upscales
+  and writes the JPEG itself. The HAL gates that with vendor capabilities
+  (`com.hihonor.device.capabilities.ultraHighResolutionSensorSupported`,
+  `sensorRemosaicSupported`, `superResolutionPictureSize=[12000 9000]`) that are not exposed as
+  Camera2 capabilities, so a normal app cannot request it.
 
 ## Preview, focus and HDR
 
