@@ -62,6 +62,14 @@ class MainActivity : AppCompatActivity() {
     private var evLower = 0
     private var evStep = 0f
 
+    /** Shown in the status area so a stale sideload is obvious at a glance. */
+    private val buildLabel: String by lazy {
+        runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            "v${info.versionName} (${info.longVersionCode})"
+        }.getOrDefault("v?")
+    }
+
     private val repository by lazy { CameraRepository(this) }
     private val enumerationExecutor =
         Executors.newSingleThreadExecutor { r -> Thread(r, "opencamo-enumerate") }
@@ -146,6 +154,7 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
+        Log.i(TAG, "opencamo $buildLabel started")
         addressText.text = serverAddress()
         toggleButton.setOnClickListener { onToggleClicked() }
         cameraSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -447,7 +456,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatus() {
         val activeServer = server
         if (activeServer == null) {
-            statusText.setText(R.string.status_stopped)
+            statusText.text = "opencamo $buildLabel\n" + getString(R.string.status_stopped)
             return
         }
         val active = controller
@@ -461,7 +470,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             "waiting for first client"
         }
-        statusText.text = "Server running on port ${OpencamoServer.DEFAULT_PORT}\n" +
+        statusText.text = "opencamo $buildLabel\n" +
+            "Server running on port ${OpencamoServer.DEFAULT_PORT}\n" +
             "Clients connected: ${activeServer.clientCount()}\n" +
             "Delivered: $shownFps fps\n" +
             "Active: $config"
