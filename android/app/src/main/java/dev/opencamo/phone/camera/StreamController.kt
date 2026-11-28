@@ -63,12 +63,18 @@ class FrameHub {
         timeoutMs: Long,
         minEpoch: Long = 0L,
     ): Frame? = lock.withLock {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000
+        // timeoutMs <= 0 means "wait indefinitely" (stream sessions); a positive value is a
+        // deadline (snapshots).
+        val deadline = if (timeoutMs > 0) System.nanoTime() + timeoutMs * 1_000_000 else 0L
         try {
             while (!Thread.currentThread().isInterrupted && !isNewer(latest, afterSequence, minEpoch)) {
-                val remaining = deadline - System.nanoTime()
-                if (remaining <= 0) return null
-                frameAvailable.awaitNanos(remaining)
+                if (timeoutMs > 0) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0) return null
+                    frameAvailable.awaitNanos(remaining)
+                } else {
+                    frameAvailable.await(WAIT_POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()

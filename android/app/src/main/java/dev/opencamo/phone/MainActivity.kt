@@ -225,7 +225,10 @@ class MainActivity : AppCompatActivity() {
                 id: Long,
             ) {
                 if (bindingUi) return
-                cameras.getOrNull(position)?.let { populateResolutionSpinners(it) }
+                cameras.getOrNull(position)?.let {
+                    populateResolutionSpinners(it)
+                    applyLiveConfig()
+                }
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -329,7 +332,6 @@ class MainActivity : AppCompatActivity() {
         fpsSpinner.setSelection(if (preferred >= 0) preferred else camera.fpsRates.size - 1)
         bindingUi = false
         updatePreviewAspect(camera, resolutions.firstOrNull()?.size)
-        applyLiveConfig()
     }
 
     private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =

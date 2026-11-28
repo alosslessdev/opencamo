@@ -20,6 +20,9 @@ use crate::stream::{
 type CapsReply = Result<Capabilities, String>;
 
 /// How often the preview texture may be re-uploaded (~30 fps).
+const AUTO_RECONNECT_LIMIT: u32 = 10;
+const AUTO_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
 const TEXTURE_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Rolling FPS estimator shared by the three counters in the status bar.
@@ -79,6 +82,11 @@ pub struct App {
     loop_tx: Sender<LoopCmd>,
     loop_status: Arc<Mutex<LoopStatus>>,
     loop_written: Arc<AtomicU64>,
+
+    // Auto-reconnect after the phone closes a stream (e.g. its settings changed)
+    auto_reconnect: bool,
+    auto_retry_at: Option<Instant>,
+    auto_retries: u32,
 
     // Discovery
     discovered: Vec<Phone>,
@@ -156,6 +164,9 @@ impl App {
             last_texture_upload: None,
             last_uploaded_frame: None,
             sel_device: loopback::default_device_index(&devices),
+            auto_reconnect: true,
+            auto_retry_at: None,
+            auto_retries: 0,
             discovered: Vec::new(),
             discovery_tx,
             discovery_rx,
@@ -250,7 +261,41 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.auto_reconnect = false;
+        self.auto_retry_at = None;
         let _ = self.stream_tx.send(StreamCmd::Disconnect);
+    }
+
+    /// Reconnects by itself when the phone ends the stream (settings change, app restart).
+    fn maybe_auto_reconnect(&mut self) {
+        if !self.auto_reconnect || self.caps.is_none() || self.fetching_caps {
+            return;
+        }
+        let state = self.stream_status.lock().state.clone();
+        match state {
+            ConnState::Streaming => {
+                self.auto_retries = 0;
+                self.auto_retry_at = None;
+            }
+            ConnState::Connecting => {
+                self.auto_retry_at = None;
+            }
+            ConnState::Disconnected | ConnState::Error(_) => {
+                if self.auto_retries >= AUTO_RECONNECT_LIMIT {
+                    return;
+                }
+                let now = Instant::now();
+                match self.auto_retry_at {
+                    None => self.auto_retry_at = Some(now + AUTO_RECONNECT_DELAY),
+                    Some(at) if now >= at => {
+                        self.auto_retry_at = None;
+                        self.auto_retries += 1;
+                        self.start_connect();
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------- loopback
@@ -591,6 +636,7 @@ impl eframe::App for App {
         self.poll_caps();
         self.poll_discovery();
         self.poll_frames(ctx);
+        self.maybe_auto_reconnect();
 
         egui::TopBottomPanel::top("connect").show(ctx, |ui| {
             ui.add_space(6.0);

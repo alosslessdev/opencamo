@@ -96,6 +96,13 @@ class OpencamoServer(
 
     /** Applies a settings change made on the phone: restarts the camera and stream sessions. */
     fun reconfigure(camera: CameraDescriptor, size: Size, fps: Int) {
+        val requested = StreamConfig(camera, size, fps)
+        // Spurious UI refreshes must not kill a running stream.
+        if (currentConfig?.key == requested.key &&
+            streamController.activeCamera()?.camera2Id == camera.camera2Id
+        ) {
+            return
+        }
         synchronized(streamLock) {
             closeAllStreamSessions()
             currentConfig = StreamConfig(camera, size, fps)
