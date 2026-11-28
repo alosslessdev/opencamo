@@ -22,8 +22,16 @@ class PreviewLayout @JvmOverloads constructor(
 
     fun imageBounds(): RectF = imageRect
 
-    /** Width / height of the camera buffer (sensor orientation). */
-    var imageAspect: Float = DEFAULT_IMAGE_ASPECT
+    /** Exact size of the camera buffer; the child is laid out at this size (1:1, no scaling). */
+    var bufferWidth: Int = 4
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+            }
+        }
+
+    var bufferHeight: Int = 3
         set(value) {
             if (field != value) {
                 field = value
@@ -46,18 +54,17 @@ class PreviewLayout @JvmOverloads constructor(
         setMeasuredDimension(width, height)
 
         val swap = childRotation % 180 != 0
-        // Upright aspect (width/height) of the image.
-        val displayWidthAspect = if (swap) 1f / imageAspect else imageAspect
-        val displayHeightPx = minOf(height.toFloat(), width / displayWidthAspect)
-        val displayWidthPx = (displayHeightPx * displayWidthAspect)
-        // The child keeps the sensor aspect; swap its layout dimensions when the view is rotated.
-        val layoutWidth = (if (swap) displayHeightPx else displayWidthPx).toInt()
-        val layoutHeight = (if (swap) displayWidthPx else displayHeightPx).toInt()
+        // The child is measured exactly at the buffer size: TextureView then draws 1:1 and can
+        // never stretch the image. Rotation is a pure view transform.
+        val layoutWidth = bufferWidth
+        val layoutHeight = bufferHeight
+        val visualWidth = (if (swap) bufferHeight else bufferWidth).toFloat()
+        val visualHeight = (if (swap) bufferWidth else bufferHeight).toFloat()
         imageRect.set(
-            (width - displayWidthPx) / 2f,
-            (height - displayHeightPx) / 2f,
-            (width + displayWidthPx) / 2f,
-            (height + displayHeightPx) / 2f,
+            (width - visualWidth) / 2f,
+            (height - visualHeight) / 2f,
+            (width + visualWidth) / 2f,
+            (height + visualHeight) / 2f,
         )
 
         for (index in 0 until childCount) {
@@ -92,7 +99,4 @@ class PreviewLayout @JvmOverloads constructor(
         }
     }
 
-    private companion object {
-        const val DEFAULT_IMAGE_ASPECT = 4f / 3f
-    }
 }

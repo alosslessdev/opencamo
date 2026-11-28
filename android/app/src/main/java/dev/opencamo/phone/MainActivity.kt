@@ -427,7 +427,6 @@ class MainActivity : AppCompatActivity() {
         val displayedHeight = if (rotation % 180 == 0) target.height else target.width
         // The buffer keeps the sensor aspect; rotation swaps it for display, so a 4:3 stream
         // becomes 3:4 in portrait exactly like a camera app.
-        previewContainer.imageAspect = target.width.toFloat() / target.height
         previewContainer.childRotation = rotation
         applyPreviewBufferSize(camera, target)
     }
@@ -437,12 +436,22 @@ class MainActivity : AppCompatActivity() {
      * screen-sized preview exceeds this HAL's stream budget.
      */
     private fun applyPreviewBufferSize(camera: CameraDescriptor, size: Size) {
-        val texture = previewView.surfaceTexture ?: return
-        val longEdge = maxOf(size.width, size.height).toFloat()
-        val scale = if (longEdge > PREVIEW_MAX_EDGE) PREVIEW_MAX_EDGE / longEdge else 1f
-        val bufferWidth = (size.width * scale).toInt().coerceAtLeast(2)
-        val bufferHeight = (size.height * scale).toInt().coerceAtLeast(2)
-        texture.setDefaultBufferSize(bufferWidth, bufferHeight)
+        // Pick a *supported* preview size with the same aspect as the stream, so the buffer and the
+        // view agree exactly and the TextureView never scales the image.
+        val targetAspect = size.width.toFloat() / size.height
+        val previewSize = camera.sizes
+            .filter {
+                kotlin.math.abs(it.width.toFloat() / it.height - targetAspect) < 0.01f &&
+                    maxOf(it.width, it.height) <= PREVIEW_MAX_EDGE
+            }
+            .maxByOrNull { it.width * it.height }
+            ?: camera.sizes
+                .filter { maxOf(it.width, it.height) <= PREVIEW_MAX_EDGE }
+                .maxByOrNull { it.width * it.height }
+            ?: size
+        previewContainer.bufferWidth = previewSize.width
+        previewContainer.bufferHeight = previewSize.height
+        previewView.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
     }
 
     // ------------------------------------------------------------------------------ focus & expo
@@ -691,6 +700,6 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_FPS = 30
         private const val TICK_INTERVAL_MS = 1000L
         private const val FOCUS_SEEK_STEPS = 1000
-        private const val PREVIEW_MAX_EDGE = 1024f
+        private const val PREVIEW_MAX_EDGE = 1280
     }
 }
