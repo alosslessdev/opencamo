@@ -715,8 +715,42 @@ class MainActivity : AppCompatActivity() {
     private fun selectedFps(camera: CameraDescriptor): Int =
         camera.fpsRates.maxOrNull() ?: DEFAULT_FPS
 
-    private fun serverAddress(): String =
-        "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"
+    /** All usable addresses, one per line ("http://ip:47777 (Wi-Fi)"); both transports are live. */
+    private fun serverAddress(): String {
+        val addresses = deviceAddresses()
+        return if (addresses.isEmpty()) {
+            "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"
+        } else {
+            addresses.joinToString("\n")
+        }
+    }
+
+    /** Every address a client can use, labelled by transport (there is no mode to switch). */
+    private fun deviceAddresses(): List<String> {
+        val labelled = mutableListOf<Pair<Int, String>>()
+        runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().toList().forEach { nic ->
+                if (!nic.isUp || nic.isLoopback) return@forEach
+                val label = when {
+                    nic.name.startsWith("wlan") -> "Wi-Fi"
+                    nic.name.startsWith("usb") || nic.name.startsWith("rndis") -> "USB"
+                    nic.name.startsWith("eth") || nic.name.startsWith("enp") -> "Ethernet"
+                    else -> null
+                } ?: return@forEach
+                val rank = when (label) {
+                    "Wi-Fi" -> 0
+                    "USB" -> 1
+                    else -> 2
+                }
+                nic.inetAddresses.toList().forEach { address ->
+                    val ip = address as? java.net.Inet4Address ?: return@forEach
+                    if (ip.isLoopbackAddress || ip.isLinkLocalAddress) return@forEach
+                    labelled += rank to "http://${ip.hostAddress}:${OpencamoServer.DEFAULT_PORT}  ($label)"
+                }
+            }
+        }
+        return labelled.sortedBy { it.first }.map { it.second }.distinct()
+    }
 
     /**
      * Address clients can use: the Wi-Fi address when connected, otherwise the USB-tethering

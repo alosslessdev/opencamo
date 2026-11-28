@@ -53,10 +53,18 @@ Or press **Run** in Android Studio with the device connected/selected.
 
 ## USB instead of Wi-Fi
 
-Two options: enable **USB tethering** on the phone (no adb; the phone appears on the host as a
-`192.168.42.x` network interface), or keep USB debugging on and use `adb forward tcp:47777
-tcp:47777` from the computer. The app binds `0.0.0.0`, so both work without changes and the status
-area shows the tether address when Wi-Fi is off.
+The app does not switch transports: `ServerSocket(47777)` binds `0.0.0.0`, so Wi-Fi, USB
+tethering and an `adb forward` all reach the same server at the same time. The address area now
+lists every usable address with its transport, e.g.
+
+```
+http://192.168.0.4:47777  (Wi-Fi)
+http://192.168.42.129:47777  (USB)
+```
+
+Two ways to use USB from the computer: enable **USB tethering** on the phone (no adb; the host
+gets a `192.168.42.x` interface), or keep USB debugging on and run `adb forward tcp:47777
+tcp:47777` from the computer.
 
 ## Original USB note
 
