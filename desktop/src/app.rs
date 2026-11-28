@@ -235,9 +235,28 @@ impl App {
         self.fetching_caps = false;
         match reply {
             Ok(caps) => {
-                // Default selection = first advertised camera/resolution.
+                // Default to a webcam-friendly resolution: 1280x720 when offered, else the
+                // largest size up to 1280 wide, else whatever the camera lists first.
                 self.sel_camera = 0;
-                self.sel_resolution = 0;
+                self.sel_resolution = caps
+                    .cameras
+                    .first()
+                    .map(|cam| {
+                        let exact = cam
+                            .resolutions
+                            .iter()
+                            .position(|r| r.width == 1280 && r.height == 720);
+                        exact.unwrap_or_else(|| {
+                            cam.resolutions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, r)| r.width <= 1280)
+                                .max_by_key(|(_, r)| r.width * r.height)
+                                .map(|(i, _)| i)
+                                .unwrap_or(0)
+                        })
+                    })
+                    .unwrap_or(0);
                 self.caps = Some(caps);
                 self.apply_selection();
             }
