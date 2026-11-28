@@ -167,6 +167,15 @@ class StreamController(
     var lastError: String? = null
         private set
 
+    /** Age (capture -> publish) and encode time of the most recent frame, for latency work. */
+    @Volatile
+    var lastFrameAgeMs: Int = 0
+        private set
+
+    @Volatile
+    var lastEncodeMs: Int = 0
+        private set
+
     private var lastAfState = -1
     private var lastLensDistance = -1f
     private val focusTrace = object : CameraCaptureSession.CaptureCallback() {
@@ -219,6 +228,7 @@ class StreamController(
         @Volatile var manualIso: Int? = null
         @Volatile var manualShutterNs: Long? = null
         /** AE-only region (separate from the AF lock region). */
+        @Volatile var torch: Boolean = false
         @Volatile var aeRegion: MeteringRectangle? = null
         @Volatile var meteringMode: MeteringMode = MeteringMode.POINT
         /** Set while an explicit focus pick is being settled; the lens freezes when AF locks. */
@@ -318,6 +328,17 @@ class StreamController(
     fun activeZoom(): Float = current?.zoom ?: 1f
 
     fun hdrEnabled(): Boolean = current?.hdr ?: false
+
+    /** Torch (continuous flash) while streaming; null when the camera has no flash. */
+    fun setTorch(on: Boolean): Boolean? {
+        val config = current ?: return null
+        if (!config.camera.hasFlash) return null
+        config.torch = on
+        handler.post { reissueRepeating(config) }
+        return on
+    }
+
+    fun torchEnabled(): Boolean = current?.torch ?: false
 
     // ------------------------------------------------------------------------------ exposure
 
@@ -837,6 +858,11 @@ class StreamController(
             builder.addTarget(targetSurface)
             preview?.takeIf { it.isValid }?.let { builder.addTarget(it) }
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            // Preview does not need the zero-shutter-lag queue: with ZSL the HAL holds extra
+            // frames, which shows up as ~100 ms of capture-to-app latency.
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+            }
             config.camera.aeRangeFor(config.fps)?.let {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
@@ -857,6 +883,12 @@ class StreamController(
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, config.evIndex)
                 }
                 builder.set(CaptureRequest.CONTROL_AE_LOCK, config.aeLock)
+            }
+            if (config.camera.hasFlash) {
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (config.torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
+                )
             }
             val manual = config.manualFocus
             val region = config.focusRegion
@@ -934,8 +966,15 @@ class StreamController(
             val epoch = pendingEpoch.get()
             try {
                 if (config != null && config.epoch == epoch) {
+                    val startedAt = SystemClock.elapsedRealtimeNanos()
                     val jpeg = if (config.jpegOnly) readJpeg(image) else imageToJpeg(image, config.rotation)
                     if (jpeg != null) {
+                        val now = SystemClock.elapsedRealtimeNanos()
+                        // Capture timestamp shares the elapsedRealtimeNanos clock on Android.
+                        val ageMs = ((now - image.timestamp) / 1_000_000L).coerceAtLeast(0L)
+                        val encodeMs = (now - startedAt) / 1_000_000L
+                        lastFrameAgeMs = ageMs.toInt()
+                        lastEncodeMs = encodeMs.toInt()
                         hub.publish(jpeg, config.epoch)
                         recordFrame(config)
                     }

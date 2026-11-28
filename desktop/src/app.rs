@@ -23,7 +23,7 @@ type CapsReply = Result<Capabilities, String>;
 const AUTO_RECONNECT_LIMIT: u32 = 10;
 const AUTO_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-const TEXTURE_MIN_INTERVAL: Duration = Duration::from_millis(33);
+const TEXTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Rolling FPS estimator shared by the three counters in the status bar.
 struct FpsMeter {
@@ -73,6 +73,8 @@ pub struct App {
     frame_rx: Receiver<Arc<Frame>>,
     texture: Option<egui::TextureHandle>,
     last_texture_upload: Option<Instant>,
+    /// Phone-reported capture-to-send latency of the newest frame.
+    last_age_ms: Option<u32>,
     last_uploaded_frame: Option<u64>,
 
     // Loopback
@@ -162,6 +164,7 @@ impl App {
             frame_rx: ui_rx,
             texture: None,
             last_texture_upload: None,
+            last_age_ms: None,
             last_uploaded_frame: None,
             sel_device: loopback::default_device_index(&devices),
             auto_reconnect: true,
@@ -360,6 +363,9 @@ impl App {
             if now.duration_since(t) < TEXTURE_MIN_INTERVAL {
                 return;
             }
+        }
+        if let Some(age) = frame.age_ms {
+            self.last_age_ms = Some(age);
         }
         let image = egui::ColorImage::from_rgb(
             [frame.width as usize, frame.height as usize],
@@ -627,6 +633,10 @@ impl App {
             ui.label(format!("loopback {:.1} fps", l_fps));
             ui.separator();
             ui.label(format!("{} frames decoded", decoded));
+            if let Some(age) = self.last_age_ms {
+                ui.separator();
+                ui.label(format!("phone latency {age} ms"));
+            }
         });
     }
 }

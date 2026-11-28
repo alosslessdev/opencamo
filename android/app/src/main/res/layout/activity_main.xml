@@ -251,6 +251,16 @@
             android:textSize="10sp" />
 
         <Button
+            android:id="@+id/button_torch"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:paddingLeft="0dp"
+            android:paddingRight="0dp"
+            android:text="@string/torch"
+            android:textSize="10sp" />
+
+        <Button
             android:id="@+id/button_toggle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"

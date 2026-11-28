@@ -33,6 +33,7 @@ data class CameraDescriptor(
     val fpsRates: List<Int>,
     val aeFpsRanges: List<Range<Int>>,
     val zoomRange: Range<Float>?,
+    val hasFlash: Boolean,
     val autoFocus: Boolean,
     /** "scene_mode" (standard CONTROL_SCENE_MODE_HDR), "vendor:<name>", or null when HDR is unavailable. */
     val hdrMechanism: String?,
@@ -188,6 +189,7 @@ class CameraRepository(private val context: Context) {
                 ?: Rect(0, 0, sizes.first().width, sizes.first().height)
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
                 ?: intArrayOf()
+            val hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             val minFocusDistance =
                 characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val evRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -238,6 +240,7 @@ class CameraRepository(private val context: Context) {
                 fpsRates = supportedFpsRates(aeRanges),
                 aeFpsRanges = aeRanges,
                 zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE),
+                hasFlash = hasFlash,
                 autoFocus = afModes.any {
                     it == CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
                         it == CameraCharacteristics.CONTROL_AF_MODE_AUTO

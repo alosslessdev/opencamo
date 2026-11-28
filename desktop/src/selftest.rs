@@ -107,10 +107,10 @@ fn run_inner(url: &str, n_frames: usize) -> anyhow::Result<SelftestStats> {
         let part = read_part(&mut reader)
             .with_context(|| format!("reading part {} of {}", i + 1, n_frames))?
             .ok_or_else(|| anyhow::anyhow!("stream ended after {} frames", i))?;
-        bytes += part.len();
+        bytes += part.jpeg.len();
 
         let t0 = Instant::now();
-        let frame = decode_jpeg(i as u64, &part)
+        let frame = decode_jpeg(i as u64, &part.jpeg, part.age_ms)
             .with_context(|| format!("decoding frame {}", i + 1))?;
         let dt = t0.elapsed();
         decode_total += dt;

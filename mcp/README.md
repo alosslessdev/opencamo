@@ -52,6 +52,7 @@ standard library. It runs over stdio, so an MCP client spawns it:
 | `focus_policy(implicit\|always\|off)` | whether explicit picks lock (default implicit, auto-releases) |
 | `focus_auto()` | back to continuous AF |
 | `zoom(ratio)` | sensor zoom; `< 1` selects the ultra-wide where exposed |
+| `torch(on)` | torch / continuous flash while streaming |
 | `hdr(on)` | SCENE_MODE_HDR (or the HAL's vendor HDR key) |
 | `exposure(ev)` | exposure compensation, auto loop stays on |
 | `exposure_manual(iso, shutter_ns)` | manual ISO + shutter (MANUAL_SENSOR) |

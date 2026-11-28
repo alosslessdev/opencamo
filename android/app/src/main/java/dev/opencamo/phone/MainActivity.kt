@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lockOrientation: CheckBox
     private lateinit var settingsPanel: View
     private lateinit var settingsButton: Button
+    private lateinit var torchButton: Button
 
     /** Shown in the status area so a stale sideload is obvious at a glance. */
     private val buildLabel: String by lazy {
@@ -161,6 +162,7 @@ class MainActivity : AppCompatActivity() {
         lockOrientation = findViewById(R.id.check_lock_orientation)
         settingsPanel = findViewById(R.id.settings_panel)
         settingsButton = findViewById(R.id.button_settings)
+        torchButton = findViewById(R.id.button_torch)
 
         Log.i(TAG, "opencamo $buildLabel started")
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as
@@ -490,6 +492,12 @@ class MainActivity : AppCompatActivity() {
             focusDistanceText.setText(R.string.focus_distance_auto)
             refreshToggleStates()
         }
+        torchButton.setOnClickListener {
+            val active = controller ?: return@setOnClickListener
+            val on = !active.torchEnabled()
+            active.setTorch(on)
+            refreshToggleStates()
+        }
         focusLockButton.setOnClickListener {
             val active = controller ?: return@setOnClickListener
             val lock = !active.focusLocked()
@@ -666,6 +674,7 @@ class MainActivity : AppCompatActivity() {
         styleToggle(focusLockButton, locked)
         focusLockButton.setText(if (locked) R.string.unlock_focus else R.string.lock_focus)
         styleToggle(autoFocusButton, active != null && !locked && !manualFocus)
+        styleToggle(torchButton, active?.torchEnabled() == true)
         val exposure = active?.exposureState()
         val manualExposure = exposure?.get("manual") == true
         val aeLocked = exposure?.get("lock") == true

@@ -171,6 +171,18 @@ Clears EV bias, AE lock and manual ISO/shutter.
 All exposure calls return `{"ok":true,"ev":..,"ev_index":..,"lock":..,"iso":..,"shutter_ns":..,
 "manual":..}` plus the camera's ranges.
 
+### `GET /v1/torch?on=<0|1>`
+
+Torch (continuous flash) while streaming, implemented as
+`FLASH_MODE_TORCH` on the repeating request. `400` when the camera has no flash; capabilities
+report `"flash": true|false`.
+
+### Latency
+
+Each stream part carries `X-Frame-Age-Ms: <n>` — capture-to-send time on the phone (camera
+pipeline + encode). `/v1/stats` exposes the same as `latency.frame_age_ms` plus
+`latency.encode_ms`.
+
 ### `GET /v1/stats`
 
 `{"clients":0,"delivered":123,"zoom":1.0,"hdr":false,"active":{"camera":"back","width":1280,

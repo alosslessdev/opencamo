@@ -26,6 +26,14 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    /// Phone-reported capture-to-send time (X-Frame-Age-Ms), when the phone provides it.
+    pub age_ms: Option<u32>,
+}
+
+/// One multipart part: the JPEG payload plus the headers we care about.
+pub struct Part {
+    pub jpeg: Vec<u8>,
+    pub age_ms: Option<u32>,
 }
 
 /// Connection state surfaced to the UI status bar.
@@ -162,8 +170,19 @@ pub fn describe_ureq_error(e: ureq::Error) -> String {
 /// Read exactly one multipart part: `--frame` line, headers (with
 /// `Content-Length`), `<n>` JPEG bytes, trailing CRLF.
 ///
+/// Header names are case-insensitive; `X-Frame-Age-Ms` is optional.
+///
 /// Returns `Ok(None)` at a clean end of stream (`--frame--` or EOF).
-pub fn read_part<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<Vec<u8>>> {
+fn line_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (left, right) = line.split_once(':')?;
+    if left.trim().eq_ignore_ascii_case(name) {
+        Some(right.trim())
+    } else {
+        None
+    }
+}
+
+pub fn read_part<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<Part>> {
     // Boundary line; tolerate an optional leading CRLF / preamble lines.
     loop {
         let mut line = String::new();
@@ -187,6 +206,7 @@ pub fn read_part<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<Vec<u8>>> 
 
     // Part headers up to the blank line.
     let mut content_length: Option<usize> = None;
+    let mut age_ms: Option<u32> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).context("reading part headers")?;
@@ -207,6 +227,8 @@ pub fn read_part<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<Vec<u8>>> 
                     bail!("Content-Length {} exceeds limit", v);
                 }
                 content_length = Some(v);
+            } else if let Some(v) = line_value(&line, "X-Frame-Age-Ms") {
+                age_ms = v.parse::<u32>().ok();
             }
         }
     }
@@ -219,11 +241,11 @@ pub fn read_part<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<Vec<u8>>> 
     // Trailing CRLF after the payload; tolerate EOF right after it.
     let mut crlf = [0u8; 2];
     let _ = reader.read_exact(&mut crlf);
-    Ok(Some(buf))
+    Ok(Some(Part { jpeg: buf, age_ms }))
 }
 
 /// Decode a JPEG buffer into an RGB8 `Frame`.
-pub fn decode_jpeg(id: u64, jpeg: &[u8]) -> anyhow::Result<Frame> {
+pub fn decode_jpeg(id: u64, jpeg: &[u8], age_ms: Option<u32>) -> anyhow::Result<Frame> {
     let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
         .context("JPEG decode failed")?
         .to_rgb8();
@@ -236,6 +258,7 @@ pub fn decode_jpeg(id: u64, jpeg: &[u8]) -> anyhow::Result<Frame> {
         width,
         height,
         rgb: img.into_raw(),
+        age_ms,
     })
 }
 
@@ -339,7 +362,7 @@ fn session(
         // unique across reconnects (the UI dedupes on them).
         let id = stats.delivered.fetch_add(1, Ordering::Relaxed);
 
-        let frame = decode_jpeg(id, &part)?;
+        let frame = decode_jpeg(id, &part.jpeg, part.age_ms)?;
         stats.decoded.fetch_add(1, Ordering::Relaxed);
 
         let frame = Arc::new(frame);

@@ -244,6 +244,11 @@ def exposure_auto() -> dict:
     return _json("/v1/exposure/auto")
 
 
+@server.tool(description="Torch on/off (continuous flash while streaming).")
+def torch(on: bool) -> dict:
+    return _json("/v1/torch", {"on": "1" if on else "0"})
+
+
 @server.tool(description="Enable or disable HDR (SCENE_MODE_HDR, or the HAL's vendor HDR key).")
 def hdr(on: bool) -> dict:
     return _json("/v1/hdr", {"on": "1" if on else "0"})

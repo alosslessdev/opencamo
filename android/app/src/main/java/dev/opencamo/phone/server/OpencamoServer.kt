@@ -170,6 +170,7 @@ class OpencamoServer(
                 PATH_FOCUS_AUTO -> handleFocusAuto(output, parseQuery(query))
                 PATH_ZOOM -> handleZoom(output, parseQuery(query))
                 PATH_HDR -> handleHdr(output, parseQuery(query))
+                PATH_TORCH -> handleTorch(output, parseQuery(query))
                 PATH_EXPOSURE -> handleExposure(output, parseQuery(query))
                 PATH_EXPOSURE_AUTO -> handleExposureAuto(output, parseQuery(query))
                 PATH_METERING -> handleMetering(output, parseQuery(query))
@@ -223,6 +224,7 @@ class OpencamoServer(
                 .put("hidden", camera.hidden)
                 .put("auto_focus", camera.autoFocus)
                 .put("hdr", camera.hdrMechanism != null)
+                .put("flash", camera.hasFlash)
                 .put(
                     "focus",
                     JSONObject()
@@ -292,6 +294,13 @@ class OpencamoServer(
             .put("delivered", deliveredCount())
             .put("zoom", round1(streamController.activeZoom().toDouble()))
             .put("hdr", streamController.hdrEnabled())
+            .put("torch", streamController.torchEnabled())
+            .put(
+                "latency",
+                JSONObject()
+                    .put("frame_age_ms", streamController.lastFrameAgeMs)
+                    .put("encode_ms", streamController.lastEncodeMs),
+            )
             .put("exposure", JSONObject(streamController.exposureState()))
             .put(
                 "focus",
@@ -421,6 +430,7 @@ class OpencamoServer(
             val partHeader = "--frame\r\n" +
                 "Content-Type: image/jpeg\r\n" +
                 "Content-Length: ${frame.data.size}\r\n" +
+                "X-Frame-Age-Ms: ${streamController.lastFrameAgeMs}\r\n" +
                 "\r\n"
             output.write(partHeader.toByteArray(Charsets.US_ASCII))
             output.write(frame.data)
@@ -754,6 +764,37 @@ class OpencamoServer(
         return state.toString()
     }
 
+    /** Torch (continuous flash) while streaming. */
+    private fun handleTorch(output: OutputStream, query: Map<String, String>) {
+        val on = when (query[PARAM_ON]?.lowercase()) {
+            "1", "true", "on" -> true
+            "0", "false", "off" -> false
+            else -> {
+                sendError(output, 400, "on must be 1/0")
+                return
+            }
+        }
+        if (streamController.activeCamera() == null) {
+            val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+            val camera = cameraRepository.query().find { it.id == cameraId }
+                ?: run {
+                    sendError(output, 404, "unknown camera: $cameraId")
+                    return
+                }
+            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+        }
+        val applied = streamController.setTorch(on)
+            ?: run {
+                sendError(output, 400, "camera has no flash")
+                return
+            }
+        sendJson(
+            output,
+            STATUS_OK,
+            JSONObject().put("ok", true).put("torch", applied).toString(),
+        )
+    }
+
     private fun handleHdr(output: OutputStream, query: Map<String, String>) {
         val on = when (query[PARAM_ON]?.lowercase()) {
             "1", "true", "on" -> true
@@ -908,6 +949,7 @@ class OpencamoServer(
         private const val PATH_FOCUS_AUTO = "/v1/focus/auto"
         private const val PATH_ZOOM = "/v1/zoom"
         private const val PATH_HDR = "/v1/hdr"
+        private const val PATH_TORCH = "/v1/torch"
         private const val PATH_EXPOSURE = "/v1/exposure"
         private const val PATH_EXPOSURE_AUTO = "/v1/exposure/auto"
         private const val PATH_METERING = "/v1/metering"
