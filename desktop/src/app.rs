@@ -260,6 +260,7 @@ impl App {
     fn disconnect(&mut self) {
         self.auto_reconnect = false;
         self.auto_retry_at = None;
+        crate::usb::remove_forward();
         let _ = self.stream_tx.send(StreamCmd::Disconnect);
     }
 
@@ -392,7 +393,7 @@ impl App {
     fn scan_network(&mut self) {
         let tx = self.discovery_tx.clone();
         std::thread::spawn(move || {
-            for phone in discovery::scan_subnet(47777) {
+            for phone in discovery::scan_local_networks(47777) {
                 if tx.send(phone).is_err() {
                     break;
                 }
@@ -419,6 +420,20 @@ impl App {
             }
             if disconnect {
                 self.disconnect();
+            }
+            if ui.button("USB (adb)").clicked() {
+                match crate::usb::ensure_forward() {
+                    Ok(addr) => {
+                        self.addr = addr;
+                        self.auto_reconnect = true;
+                        self.start_connect();
+                    }
+                    Err(e) => {
+                        self.caps_error = Some(format!(
+                            "USB: {e} — without adb, enable USB tethering on the phone instead"
+                        ));
+                    }
+                }
             }
             if self.fetching_caps {
                 ui.spinner();

@@ -53,6 +53,13 @@ Or press **Run** in Android Studio with the device connected/selected.
 
 ## USB instead of Wi-Fi
 
+Two options: enable **USB tethering** on the phone (no adb; the phone appears on the host as a
+`192.168.42.x` network interface), or keep USB debugging on and use `adb forward tcp:47777
+tcp:47777` from the computer. The app binds `0.0.0.0`, so both work without changes and the status
+area shows the tether address when Wi-Fi is off.
+
+## Original USB note
+
 The phone serves plain HTTP, so a USB cable works too — no app changes, just a
 port forward (USB is noticeably faster at 1080p than 2.4 GHz Wi-Fi):
 

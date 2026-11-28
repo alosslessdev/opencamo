@@ -6,6 +6,7 @@ mod loopback;
 mod protocol;
 mod selftest;
 mod stream;
+mod usb;
 
 use std::process::ExitCode;
 
@@ -13,6 +14,19 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
     // Headless self-test path: must never touch eframe/egui.
+    if args.get(1).map(String::as_str) == Some("--usb") {
+        match usb::ensure_forward() {
+            Ok(addr) => {
+                println!("usb: connected phone at {addr}");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("usb: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if args.get(1).map(String::as_str) == Some("--discover") {
         let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
         let phones = discovery::discover_blocking(seconds);
@@ -32,7 +46,8 @@ fn main() -> ExitCode {
 
     if args.len() > 1 {
         eprintln!(
-            "usage: opencamo-desktop [--discover [seconds]] | [--selftest <stream-url> <n_frames>]"
+            "usage: opencamo-desktop [--usb] | [--discover [seconds]] | \
+             [--selftest <stream-url> <n_frames>]"
         );
         return ExitCode::from(2);
     }

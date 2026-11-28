@@ -4,6 +4,7 @@
 //! reachable cameras instead of asking for an IP address.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -63,6 +64,59 @@ pub fn start(tx: Sender<Phone>) {
     });
 }
 
+/// All local IPv4 addresses worth probing (Wi-Fi, USB tethering/RNDIS, Ethernet).
+///
+/// `usb0`/`enp*` from Android USB tethering appears here, which is how the phone is reachable
+/// over USB without adb.
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    let mut addresses = Vec::new();
+    if let Ok(output) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            // "3: wlan0    inet 192.168.0.11/24 brd 192.168.0.255 scope global wlan0"
+            let iface = line.split(':').nth(1).map(str::trim).unwrap_or("");
+            if iface == "lo"
+                || iface.starts_with("docker")
+                || iface.starts_with("br-")
+                || iface.starts_with("virbr")
+            {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            while let Some(field) = fields.next() {
+                if field == "inet" {
+                    if let Some(cidr) = fields.next() {
+                        let ip = cidr.split('/').next().unwrap_or("");
+                        if let Ok(addr) = ip.parse::<Ipv4Addr>() {
+                            if !addr.is_loopback() && !addresses.contains(&addr) {
+                                addresses.push(addr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if addresses.is_empty() {
+        if let Some(addr) = local_ipv4() {
+            addresses.push(addr);
+        }
+    }
+    addresses
+}
+
+/// Scans every local /24 (Wi-Fi and USB tethering alike).
+pub fn scan_local_networks(port: u16) -> Vec<Phone> {
+    let mut found: Vec<Phone> = Vec::new();
+    for addr in local_ipv4s() {
+        for phone in scan_prefix(addr, port) {
+            if !found.iter().any(|p| p.addr == phone.addr) {
+                found.push(phone);
+            }
+        }
+    }
+    found
+}
+
 /// Best-effort local IPv4 (no packets are sent: a UDP connect only fills in the route source).
 pub fn local_ipv4() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -77,11 +131,7 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
 ///
 /// mDNS is filtered by some access points, so this is the fallback that always works on a flat LAN.
 /// The scan is parallel: a /24 with 64 workers finishes in about a second on Wi-Fi.
-pub fn scan_subnet(port: u16) -> Vec<Phone> {
-    let Some(local) = local_ipv4() else {
-        eprintln!("discover: no local IPv4 found");
-        return Vec::new();
-    };
+fn scan_prefix(local: Ipv4Addr, port: u16) -> Vec<Phone> {
     let octets = local.octets();
     eprintln!(
         "discover: scanning {}.{}.{}.0/24 for port {}",
@@ -161,7 +211,7 @@ pub fn scan_subnet(port: u16) -> Vec<Phone> {
 pub fn start_full(tx: Sender<Phone>) {
     start(tx.clone());
     thread::spawn(move || {
-        for phone in scan_subnet(47777) {
+        for phone in scan_local_networks(47777) {
             if tx.send(phone).is_err() {
                 break;
             }

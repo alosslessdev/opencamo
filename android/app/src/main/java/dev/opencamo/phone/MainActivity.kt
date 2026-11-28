@@ -718,14 +718,32 @@ class MainActivity : AppCompatActivity() {
     private fun serverAddress(): String =
         "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"
 
-    /** Best-effort LAN IP from WifiManager; zero means Wi-Fi is off or not connected. */
-    @Suppress("DEPRECATION")
+    /**
+     * Address clients can use: the Wi-Fi address when connected, otherwise the USB-tethering
+     * interface (so USB mode shows something usable instead of "Wi-Fi not connected").
+     */
     private fun deviceIpAddress(): String {
-        val wifiManager =
-            applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val ip = wifiManager.connectionInfo?.ipAddress ?: 0
-        if (ip == 0) return "Wi-Fi not connected"
-        return "${ip and 0xFF}.${(ip shr 8) and 0xFF}.${(ip shr 16) and 0xFF}.${(ip shr 24) and 0xFF}"
+        val candidates = mutableListOf<String>()
+        runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().toList().forEach { nic ->
+                if (!nic.isUp || nic.isLoopback) return@forEach
+                nic.inetAddresses.toList().forEach { address ->
+                    val ip = address as? java.net.Inet4Address ?: return@forEach
+                    if (ip.isLoopbackAddress || ip.isLinkLocalAddress) return@forEach
+                    val name = nic.name
+                    // Prefer Wi-Fi, then USB tethering, then anything else.
+                    val rank = when {
+                        name.startsWith("wlan") -> 0
+                        name.startsWith("usb") || name.startsWith("rndis") -> 1
+                        else -> 2
+                    }
+                    candidates += "$rank ${ip.hostAddress}"
+                }
+            }
+        }
+        val best = candidates.minByOrNull { it.substringBefore(' ') }
+        if (best != null) return best.substringAfter(' ')
+        return "Wi-Fi not connected"
     }
 
     companion object {

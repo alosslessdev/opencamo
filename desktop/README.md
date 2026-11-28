@@ -28,6 +28,22 @@ Only standard crates are used otherwise: `eframe`/`egui` (UI), `ureq` (HTTP),
 `serde`/`serde_json` (capabilities JSON), `image` (JPEG decode), `v4l`
 (v4l2 ioctls), `crossbeam-channel`, `parking_lot`, `anyhow`.
 
+## USB instead of Wi-Fi
+
+Two ways, one of which needs no adb:
+
+1. **USB tethering (no adb).** On the phone enable *Settings → Hotspot & tethering → USB
+   tethering*. The host gets a new interface (usually `usb0`, subnet `192.168.42.0/24`) and the
+   phone's server is reachable there. The desktop's *Scan* now probes **every** local /24, so the
+   phone shows up under *Found on network* — click it and connect.
+2. **adb port forward (fastest to set up, needs adb + USB debugging).** Press **USB (adb)** in the
+   client (or run `opencamo-desktop --usb`): it picks the authorized device, runs
+   `adb -s <serial> forward tcp:47777 tcp:47777`, checks the port and connects to
+   `127.0.0.1:47777`. *Disconnect* removes the forward.
+
+The phone binds `0.0.0.0`, so neither mode needs anything on the app side; with tethering the app
+also shows the tether address instead of "Wi-Fi not connected".
+
 ## AppImage
 
 ```sh
