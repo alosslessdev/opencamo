@@ -66,6 +66,11 @@ Two ways to use USB from the computer: enable **USB tethering** on the phone (no
 gets a `192.168.42.x` interface), or keep USB debugging on and run `adb forward tcp:47777
 tcp:47777` from the computer.
 
+Switching is: plug in the cable → optionally turn Wi-Fi off (*Settings → Network & internet →
+Wi-Fi*) → *Settings → Network & internet → Hotspot & tethering → USB tethering* on. It works with
+no Wi-Fi at all, e.g. on mobile data: the stream goes over the USB link, not the cellular
+connection.
+
 ## Original USB note
 
 The phone serves plain HTTP, so a USB cable works too — no app changes, just a

@@ -42,6 +42,21 @@ every interface at the same time. Pick whichever address the client should use.
 | USB, no adb | Phone: *Settings → Hotspot & tethering → USB tethering*; the computer gets a `usb0`/RNDIS interface on `192.168.42.0/24` | the tether address (shown in the app, e.g. `192.168.42.129:47777`); desktop *Scan* probes it |
 | USB + adb | USB debugging authorized; desktop **USB (adb)** or `opencamo-desktop --usb` | `127.0.0.1:47777` via `adb forward tcp:47777 tcp:47777` |
 
+### Switching to USB (works without Wi-Fi)
+
+1. Plug the cable in.
+2. Optional: turn Wi-Fi off — *Settings → Network & internet → Wi-Fi*.
+3. On the phone: *Settings → Network & internet → Hotspot & tethering → **USB tethering*** (on
+   Honor/MagicOS it lives under *Settings → Mobile network → Personal hotspot* on some builds).
+   The computer then shows a new network interface on `192.168.42.0/24`.
+4. In the desktop press **Scan**, pick the phone, Connect.
+
+This works when Wi-Fi fails or is off entirely, including when the phone is on **mobile data**:
+tethering turns the USB cable into a network link, and the stream itself travels over that link
+(host ↔ phone), not over the cellular connection. Switch back by turning USB tethering off and
+using the phone's Wi-Fi address again — nothing else changes, since both transports are served by
+the same process.
+
 The app lists every address it can be reached at, tagged with its transport:
 
 ```
