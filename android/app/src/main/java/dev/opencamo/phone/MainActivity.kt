@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -15,7 +14,8 @@ import android.util.Log
 import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
@@ -53,7 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var previewContainer: PreviewLayout
     private lateinit var idlePanel: View
-    private lateinit var previewView: TextureView
+    private lateinit var previewView: SurfaceView
     private lateinit var focusRing: FocusRingView
     private lateinit var focusSeek: SeekBar
     private lateinit var focusDistanceText: TextView
@@ -85,7 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var resolutions: List<ResolutionChoice> = emptyList()
     private var bindingUi = false
     private var lastDisplayRotation = -1
-    private var previewSurfaceObject: Surface? = null
+    private var previewBufferSize: Size? = null
     private var server: OpencamoServer? = null
     private var controller: StreamController? = null
 
@@ -336,27 +336,26 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------------------- preview
 
     private fun wirePreview() {
-        previewView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                releasePreviewSurface()
-                previewSurfaceObject = Surface(texture)
-                controller?.attachPreview(previewSurfaceObject)
+        // SurfaceView + setFixedSize: the camera writes into exactly the size we ask for and
+        // SurfaceFlinger scales the layer uniformly, so the preview can never be stretched.
+        previewView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                val camera = selectedCamera()
+                val size = selectedResolution(camera ?: return)?.size
+                if (camera != null && size != null) {
+                    ensurePreviewSurface(camera, size, holder)
+                } else {
+                    holder.setSizeFromLayout()
+                }
             }
 
-            override fun onSurfaceTextureSizeChanged(
-                texture: SurfaceTexture,
-                width: Int,
-                height: Int,
-            ) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
+                Unit
 
-            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
                 controller?.attachPreview(null)
-                releasePreviewSurface()
-                return true
             }
-
-            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-        }
+        })
 
         previewContainer.setOnTouchListener { view, event ->
             // Claim the gesture on DOWN, otherwise the ScrollView swallows it and UP never arrives.
@@ -403,11 +402,6 @@ class MainActivity : AppCompatActivity() {
         controller?.setDisplayRotation(rotation)
     }
 
-    private fun releasePreviewSurface() {
-        previewSurfaceObject?.release()
-        previewSurfaceObject = null
-    }
-
     private fun displayRotationDegrees(): Int =
         when (@Suppress("DEPRECATION") display?.rotation ?: Surface.ROTATION_0) {
             Surface.ROTATION_90 -> 90
@@ -428,18 +422,17 @@ class MainActivity : AppCompatActivity() {
         // The buffer keeps the sensor aspect; rotation swaps it for display, so a 4:3 stream
         // becomes 3:4 in portrait exactly like a camera app.
         previewContainer.childRotation = rotation
-        applyPreviewBufferSize(camera, target)
+        ensurePreviewSurface(camera, target, previewView.holder)
     }
 
     /**
      * Keeps the preview stream small (the view upscales it): a 12 MP analysis stream plus a
      * screen-sized preview exceeds this HAL's stream budget.
      */
-    private fun applyPreviewBufferSize(camera: CameraDescriptor, size: Size) {
-        // Pick a *supported* preview size with the same aspect as the stream, so the buffer and the
-        // view agree exactly and the TextureView never scales the image.
+    /** Supported preview size with the stream's aspect, small enough to share the HAL budget. */
+    private fun previewBufferSizeFor(camera: CameraDescriptor, size: Size): Size {
         val targetAspect = size.width.toFloat() / size.height
-        val previewSize = camera.sizes
+        return camera.sizes
             .filter {
                 kotlin.math.abs(it.width.toFloat() / it.height - targetAspect) < 0.01f &&
                     maxOf(it.width, it.height) <= PREVIEW_MAX_EDGE
@@ -449,9 +442,22 @@ class MainActivity : AppCompatActivity() {
                 .filter { maxOf(it.width, it.height) <= PREVIEW_MAX_EDGE }
                 .maxByOrNull { it.width * it.height }
             ?: size
-        previewContainer.bufferWidth = previewSize.width
-        previewContainer.bufferHeight = previewSize.height
-        previewView.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
+    }
+
+    /**
+     * Recreates the preview Surface when the required buffer size changes; the camera stream size
+     * follows the surface, so this is what keeps the preview 1:1 with its buffer.
+     */
+    private fun ensurePreviewSurface(camera: CameraDescriptor, size: Size, holder: SurfaceHolder) {
+        val desired = previewBufferSizeFor(camera, size)
+        previewContainer.bufferWidth = desired.width
+        previewContainer.bufferHeight = desired.height
+        if (previewBufferSize != desired) {
+            previewBufferSize = desired
+            // The camera stream follows the surface size; the view only scales the layer.
+            holder.setFixedSize(desired.width, desired.height)
+        }
+        controller?.attachPreview(holder.surface)
     }
 
     // ------------------------------------------------------------------------------ focus & expo
@@ -566,12 +572,7 @@ class MainActivity : AppCompatActivity() {
 
         server = newServer
         controller = newController
-        releasePreviewSurface()
-        previewView.surfaceTexture?.let {
-            applyPreviewBufferSize(camera, choice.size)
-            previewSurfaceObject = Surface(it)
-            newController.attachPreview(previewSurfaceObject)
-        }
+        ensurePreviewSurface(camera, choice.size, previewView.holder)
         newController.configure(camera, choice.size, fps)
         updatePreviewAspect(camera, choice.size)
 
