@@ -343,7 +343,11 @@ class OpencamoServer(
     }
 
     private fun requestedFps(camera: CameraDescriptor, query: Map<String, String>): Int =
-        camera.clampFps(query[PARAM_FPS]?.toIntOrNull() ?: DEFAULT_FPS)
+        camera.clampFps(query[PARAM_FPS]?.toIntOrNull() ?: defaultFps(camera))
+
+    /** Highest rate the camera advertises; used whenever a client does not ask for one. */
+    private fun defaultFps(camera: CameraDescriptor): Int =
+        camera.fpsRates.maxOrNull() ?: DEFAULT_FPS
 
     private fun handleStream(socket: Socket, output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
@@ -381,7 +385,7 @@ class OpencamoServer(
                 sendError(output, 400, "fps must be an integer")
                 return
             }
-        } ?: DEFAULT_FPS
+        } ?: defaultFps(camera)
         val fps = camera.clampFps(requestedFps)
 
         val config = StreamConfig(camera, size, fps)
@@ -534,7 +538,7 @@ class OpencamoServer(
                         sendError(output, 404, "unknown camera: $cameraId")
                         return
                     }
-                streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+                streamController.configure(camera, camera.largestSize, defaultFps(camera))
             }
             policy?.let { streamController.setFocusLockPolicy(it) }
             lock?.let { streamController.setFocusLock(it) }
@@ -568,7 +572,7 @@ class OpencamoServer(
             }
         }
         if (streamController.activeCamera() == null) {
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         streamController.focusAt(x, y)
         sendJson(
@@ -592,7 +596,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         val applied = streamController.setFocusDistance(diopters)
             ?: run {
@@ -621,7 +625,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         streamController.focusAuto()
         sendJson(output, STATUS_OK, JSONObject().put("ok", true).put("auto", true).toString())
@@ -640,7 +644,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         val applied = streamController.setZoom(ratio)
             ?: run {
@@ -681,7 +685,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         var error: String? = null
         if (ev != null) {
@@ -707,7 +711,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         streamController.exposureAuto()
         sendJson(output, STATUS_OK, exposureJson())
@@ -731,7 +735,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         val x = query[PARAM_X]?.toDoubleOrNull()
         val y = query[PARAM_Y]?.toDoubleOrNull()
@@ -781,7 +785,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         val applied = streamController.setTorch(on)
             ?: run {
@@ -811,7 +815,7 @@ class OpencamoServer(
                     sendError(output, 404, "unknown camera: $cameraId")
                     return
                 }
-            streamController.configure(camera, camera.largestSize, DEFAULT_FPS)
+            streamController.configure(camera, camera.largestSize, defaultFps(camera))
         }
         val applied = streamController.setHdr(on)
             ?: run {

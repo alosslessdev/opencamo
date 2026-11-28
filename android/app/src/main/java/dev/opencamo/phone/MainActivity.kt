@@ -50,7 +50,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var addressText: TextView
     private lateinit var cameraSpinner: Spinner
     private lateinit var resolutionSpinner: Spinner
-    private lateinit var fpsSpinner: Spinner
     private lateinit var toggleButton: Button
     private lateinit var statusText: TextView
     private lateinit var previewContainer: PreviewLayout
@@ -144,7 +143,6 @@ class MainActivity : AppCompatActivity() {
         addressText = findViewById(R.id.text_address)
         cameraSpinner = findViewById(R.id.spinner_camera)
         resolutionSpinner = findViewById(R.id.spinner_resolution)
-        fpsSpinner = findViewById(R.id.spinner_fps)
         toggleButton = findViewById(R.id.button_toggle)
         statusText = findViewById(R.id.text_status)
         previewContainer = findViewById(R.id.preview_container)
@@ -251,19 +249,6 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
         resolutionSpinner.onItemSelectedListener = resolutionListener
-        fpsSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long,
-            ) {
-                if (bindingUi) return
-                applyLiveConfig()
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
         meteringSpinner.adapter =
             spinnerAdapter(listOf("Point (focus point)", "Whole scene", "Highlights"))
         meteringSpinner.setSelection(0, false)
@@ -329,9 +314,6 @@ class MainActivity : AppCompatActivity() {
         resolutions = camera.sizes.map { ResolutionChoice(it, jpegOnly = false) } +
             camera.jpegSizes.map { ResolutionChoice(it, jpegOnly = true) }
         resolutionSpinner.adapter = spinnerAdapter(resolutions.map { it.label })
-        fpsSpinner.adapter = spinnerAdapter(camera.fpsRates.map { "$it fps" })
-        val preferred = camera.fpsRates.indexOf(DEFAULT_FPS)
-        fpsSpinner.setSelection(if (preferred >= 0) preferred else camera.fpsRates.size - 1)
         bindingUi = false
         updatePreviewAspect(camera, resolutions.firstOrNull()?.size)
     }
@@ -720,8 +702,9 @@ class MainActivity : AppCompatActivity() {
         resolutions.getOrNull(resolutionSpinner.selectedItemPosition)
             ?: camera.sizes.firstOrNull()?.let { ResolutionChoice(it, false) }
 
+    /** The app always streams at the camera's maximum supported rate. */
     private fun selectedFps(camera: CameraDescriptor): Int =
-        camera.fpsRates.getOrNull(fpsSpinner.selectedItemPosition) ?: DEFAULT_FPS
+        camera.fpsRates.maxOrNull() ?: DEFAULT_FPS
 
     private fun serverAddress(): String =
         "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"

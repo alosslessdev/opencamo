@@ -137,9 +137,9 @@ Registration is removed when the server stops.
 ## Usage
 
 1. Connect the phone to the same Wi-Fi network as the desktop.
-2. Open the app. It shows the address, e.g. `http://192.168.1.23:47777`, and
-   pickers for camera, resolution and frame rate (all read live from the
-   device's Camera2 capabilities — nothing is hardcoded).
+2. Open the app. It shows the address, e.g. `http://192.168.1.23:47777` and pickers for camera
+   and resolution (read live from the device's Camera2 capabilities — nothing is hardcoded).
+   The stream always runs at the camera's highest supported frame rate.
 3. Tap **Start server** and grant the camera permission. The status area shows
    server state, connected clients, delivered FPS and the active stream
    configuration.
