@@ -122,6 +122,24 @@ impl Sink {
     }
 }
 
+/// Camera/size the phone is currently configured for (`/v1/stats` -> active), if any.
+///
+/// Used after an automatic reconnect so the desktop adopts the phone's configuration instead of
+/// pulling it back to its own previous selection.
+pub fn fetch_active(base: &str) -> Option<(String, u32, u32)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout_read(Duration::from_secs(2))
+        .build();
+    let url = format!("{}/v1/stats", base.trim_end_matches('/'));
+    let value: serde_json::Value = agent.get(&url).call().ok()?.into_json().ok()?;
+    let active = value.get("active")?;
+    let camera = active.get("camera")?.as_str()?.to_string();
+    let width = active.get("width")?.as_u64()? as u32;
+    let height = active.get("height")?.as_u64()? as u32;
+    Some((camera, width, height))
+}
+
 /// Fetch `/v1/capabilities` from the phone.
 pub fn fetch_capabilities(base: &str) -> anyhow::Result<Capabilities> {
     let agent: ureq::Agent = ureq::AgentBuilder::new()

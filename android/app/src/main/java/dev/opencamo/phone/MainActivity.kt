@@ -310,12 +310,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun populateResolutionSpinners(camera: CameraDescriptor) {
+        // Keep the user's resolution across rebuilds: the resolution is the primary choice and
+        // nothing else (fps, list refresh) may silently change it.
+        val previousSize = resolutions.getOrNull(resolutionSpinner.selectedItemPosition)?.size
         bindingUi = true
         resolutions = camera.sizes.map { ResolutionChoice(it, jpegOnly = false) } +
             camera.jpegSizes.map { ResolutionChoice(it, jpegOnly = true) }
         resolutionSpinner.adapter = spinnerAdapter(resolutions.map { it.label })
+        if (previousSize != null) {
+            val index = resolutions.indexOfFirst { it.size == previousSize }
+            if (index >= 0) resolutionSpinner.setSelection(index)
+        }
         bindingUi = false
-        updatePreviewAspect(camera, resolutions.firstOrNull()?.size)
+        updatePreviewAspect(camera, resolutions.getOrNull(resolutionSpinner.selectedItemPosition)?.size)
     }
 
     private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =

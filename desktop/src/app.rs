@@ -89,6 +89,9 @@ pub struct App {
     auto_reconnect: bool,
     auto_retry_at: Option<Instant>,
     auto_retries: u32,
+    /// After an explicit connect/apply the phone legitimately closes the previous stream; do not
+    /// race it with an automatic reconnect.
+    suppress_reconnect_until: Option<Instant>,
 
     // Discovery
     discovered: Vec<Phone>,
@@ -170,6 +173,7 @@ impl App {
             auto_reconnect: true,
             auto_retry_at: None,
             auto_retries: 0,
+            suppress_reconnect_until: None,
             discovered: Vec::new(),
             discovery_tx,
             discovery_rx,
@@ -235,10 +239,33 @@ impl App {
         self.fetching_caps = false;
         match reply {
             Ok(caps) => {
-                // Default to a webcam-friendly resolution: 1280x720 when offered, else the
-                // largest size up to 1280 wide, else whatever the camera lists first.
-                self.sel_camera = 0;
-                self.sel_resolution = caps
+                // Keep the current camera/resolution across refreshes; only the first connect
+                // picks a default (1280x720 when offered, else the largest size up to 1280 wide).
+                let previous_camera = self
+                    .caps
+                    .as_ref()
+                    .and_then(|c| c.cameras.get(self.sel_camera))
+                    .map(|c| c.id.clone());
+                let previous_size = self
+                    .caps
+                    .as_ref()
+                    .and_then(|c| c.cameras.get(self.sel_camera))
+                    .and_then(|c| c.resolutions.get(self.sel_resolution))
+                    .map(|r| (r.width, r.height));
+                self.sel_camera = previous_camera
+                    .and_then(|id| caps.cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                self.sel_resolution = previous_size
+                    .and_then(|(w, h)| {
+                        caps.cameras
+                            .get(self.sel_camera)
+                            .and_then(|c| {
+                                c.resolutions
+                                    .iter()
+                                    .position(|r| r.width == w && r.height == h)
+                            })
+                    })
+                    .unwrap_or_else(|| caps
                     .cameras
                     .first()
                     .map(|cam| {
@@ -256,7 +283,7 @@ impl App {
                                 .unwrap_or(0)
                         })
                     })
-                    .unwrap_or(0);
+                    .unwrap_or(0));
                 self.caps = Some(caps);
                 self.apply_selection();
             }
@@ -277,8 +304,11 @@ impl App {
             return;
         };
         let base = protocol::normalize_base(&self.addr);
-        let fps = res.preferred_fps();
-        let url = protocol::stream_url(&base, &cam.id, res.width, res.height, fps);
+        let url = protocol::stream_url(&base, &cam.id, res.width, res.height);
+        // The phone closes the old session when the configuration changes; that is not a failure.
+        self.suppress_reconnect_until = Some(Instant::now() + Duration::from_secs(4));
+        self.auto_retry_at = None;
+        self.auto_retries = 0;
         let _ = self.stream_tx.send(StreamCmd::Connect { url });
     }
 
@@ -292,6 +322,13 @@ impl App {
     fn maybe_auto_reconnect(&mut self) {
         if !self.auto_reconnect || self.caps.is_none() || self.fetching_caps {
             return;
+        }
+        if let Some(until) = self.suppress_reconnect_until {
+            if Instant::now() < until {
+                self.auto_retry_at = None;
+                return;
+            }
+            self.suppress_reconnect_until = None;
         }
         let state = self.stream_status.lock().state.clone();
         match state {

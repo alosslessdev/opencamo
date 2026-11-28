@@ -29,14 +29,10 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    /// Human readable "WxH@fps1/fps2" label for the UI.
+    /// Resolution-only label for the UI; frame rate is chosen automatically (max) and is not
+    /// part of the selection.
     pub fn label(&self) -> String {
-        if self.fps.is_empty() {
-            format!("{}x{}", self.width, self.height)
-        } else {
-            let fps: Vec<String> = self.fps.iter().map(|f| f.to_string()).collect();
-            format!("{}x{}@{}", self.width, self.height, fps.join("/"))
-        }
+        format!("{}x{}", self.width, self.height)
     }
 
     /// The fps we request for this resolution (highest advertised rate).
@@ -84,14 +80,15 @@ pub fn normalize_base(input: &str) -> String {
 }
 
 /// Build the `/v1/stream` URL for the given parameters.
-pub fn stream_url(base: &str, camera: &str, width: u32, height: u32, fps: u32) -> String {
+/// Stream URL for a resolution. The frame rate is left to the phone: it runs each resolution at
+/// whatever rate that resolution supports, so no `fps` parameter is sent.
+pub fn stream_url(base: &str, camera: &str, width: u32, height: u32) -> String {
     format!(
-        "{}/v1/stream?camera={}&width={}&height={}&fps={}",
+        "{}/v1/stream?camera={}&width={}&height={}",
         base.trim_end_matches('/'),
         camera,
         width,
-        height,
-        fps
+        height
     )
 }
 
