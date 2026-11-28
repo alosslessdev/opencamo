@@ -34,6 +34,7 @@ import dev.opencamo.phone.camera.CameraRepository
 import dev.opencamo.phone.camera.FocusLockPolicy
 import dev.opencamo.phone.camera.MeteringMode
 import dev.opencamo.phone.camera.StreamController
+import dev.opencamo.phone.server.MdnsAdvertiser
 import dev.opencamo.phone.server.OpencamoServer
 import dev.opencamo.phone.ui.PreviewLayout
 import dev.opencamo.phone.ui.FocusRingView
@@ -89,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     private var previewBufferSize: Size? = null
     private var server: OpencamoServer? = null
     private var controller: StreamController? = null
+    private val mdns by lazy { MdnsAdvertiser(this, Build.MODEL) }
 
     private var lastDelivered = 0L
     private var lastTickAt = 0L
@@ -205,6 +207,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mdns.stop()
         uiHandler.removeCallbacks(statusTicker)
         stopServer()
         enumerationExecutor.shutdownNow()
@@ -574,6 +577,7 @@ class MainActivity : AppCompatActivity() {
 
         server = newServer
         controller = newController
+        mdns.start(OpencamoServer.DEFAULT_PORT)
         ensurePreviewSurface(camera, choice.size, previewView.holder)
         newController.configure(camera, choice.size, fps)
         updatePreviewAspect(camera, choice.size)
@@ -611,6 +615,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopServer() {
         uiHandler.removeCallbacks(statusTicker)
+        mdns.stop()
         server?.stop()
         server = null
         controller?.release()

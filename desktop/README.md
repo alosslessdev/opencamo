@@ -16,7 +16,15 @@ cargo build --release
 # binary: target/release/opencamo-desktop
 ```
 
-Only standard crates are used: `eframe`/`egui` (UI), `ureq` (HTTP),
+Discovery: `mdns-sd` browses `_opencamo._tcp`; when the network filters multicast the client
+falls back to probing the local /24 for port 47777 and verifying `/v1/capabilities`. Found phones
+appear in the connect row (*Found on network*) and can be selected directly:
+
+```sh
+opencamo-desktop --discover 5     # headless: print discovered phones, exit 1 if none
+```
+
+Only standard crates are used otherwise: `eframe`/`egui` (UI), `ureq` (HTTP),
 `serde`/`serde_json` (capabilities JSON), `image` (JPEG decode), `v4l`
 (v4l2 ioctls), `crossbeam-channel`, `parking_lot`, `anyhow`.
 

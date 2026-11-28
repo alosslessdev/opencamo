@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use parking_lot::Mutex;
 
+use crate::discovery::{self, Phone};
 use crate::loopback::{self, DeviceInfo, LoopCmd, LoopStatus, NO_DEVICES_HINT};
 use crate::protocol::{self, Capabilities};
 use crate::stream::{
@@ -79,6 +80,11 @@ pub struct App {
     loop_status: Arc<Mutex<LoopStatus>>,
     loop_written: Arc<AtomicU64>,
 
+    // Discovery
+    discovered: Vec<Phone>,
+    discovery_tx: Sender<Phone>,
+    discovery_rx: Receiver<Phone>,
+
     // Status bar meters
     delivered_fps: FpsMeter,
     decode_fps: FpsMeter,
@@ -94,6 +100,8 @@ impl App {
         let sink_ui = Sink::new(ui_tx, ui_rx.clone());
         let sink_loop = Sink::new(lb_tx, lb_rx.clone());
 
+        let (discovery_tx, discovery_rx) = crossbeam_channel::unbounded::<Phone>();
+        discovery::start_full(discovery_tx.clone());
         let stream_status = Arc::new(Mutex::new(StreamStatus::default()));
         let stream_stats = Arc::new(StreamStats::default());
         let loop_status = Arc::new(Mutex::new(LoopStatus::default()));
@@ -148,6 +156,9 @@ impl App {
             last_texture_upload: None,
             last_uploaded_frame: None,
             sel_device: loopback::default_device_index(&devices),
+            discovered: Vec::new(),
+            discovery_tx,
+            discovery_rx,
             devices,
             scan_error,
             loop_tx,
@@ -184,6 +195,17 @@ impl App {
     }
 
     /// Poll the capabilities fetch result (non-blocking).
+    fn poll_discovery(&mut self) {
+        while let Ok(phone) = self.discovery_rx.try_recv() {
+            if !self.discovered.iter().any(|p| p.addr == phone.addr) {
+                self.discovered.push(phone);
+                if self.discovered.len() > 8 {
+                    self.discovered.remove(0);
+                }
+            }
+        }
+    }
+
     fn poll_caps(&mut self) {
         let Some(rx) = &self.connect_rx else { return };
         let reply = match rx.try_recv() {
@@ -314,6 +336,18 @@ impl App {
 
     // ---------------------------------------------------------------- layout
 
+    /// Re-runs the subnet scan; results arrive through the discovery channel.
+    fn scan_network(&mut self) {
+        let tx = self.discovery_tx.clone();
+        std::thread::spawn(move || {
+            for phone in discovery::scan_subnet(47777) {
+                if tx.send(phone).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     fn ui_connect(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Phone address:");
@@ -332,6 +366,30 @@ impl App {
             if self.fetching_caps {
                 ui.spinner();
                 ui.label("Fetching capabilities…");
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Found on network:");
+            if self.discovered.is_empty() {
+                ui.weak("none yet");
+            } else {
+                let mut pick = None;
+                for phone in &self.discovered {
+                    if ui
+                        .button(format!("{} — {}", phone.name, phone.addr))
+                        .clicked()
+                    {
+                        pick = Some(phone.addr.clone());
+                    }
+                }
+                if let Some(addr) = pick {
+                    self.addr = addr;
+                    self.start_connect();
+                }
+            }
+            if ui.button("Scan").clicked() {
+                self.scan_network();
             }
         });
 
@@ -531,6 +589,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_caps();
+        self.poll_discovery();
         self.poll_frames(ctx);
 
         egui::TopBottomPanel::top("connect").show(ctx, |ui| {

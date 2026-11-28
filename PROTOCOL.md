@@ -10,11 +10,17 @@ possible v2 addition (`/v1/stream?format=h264`), not required for v1.
 
 ## Discovery (optional, convenience)
 
-Phone advertises mDNS/Bonjour service `_opencamo._tcp.local` with TXT records:
+The phone advertises `_opencamo._tcp` over mDNS/DNS-SD (Android `NsdManager`) while the server
+runs, with TXT records:
+
 - `ver=1`
 - `name=<human readable device name>`
 
-Manual IP entry is always supported; mDNS is not required for v1 clients.
+The service instance is `opencamo-<model>`; the SRV port is 47777.
+
+Manual IP entry is always supported. Many access points filter multicast, so clients SHOULD also
+offer a fallback: probe the local /24 for TCP 47777 and confirm with `GET /v1/capabilities`
+(`"app": "opencamo"`). The desktop client does exactly this (`--discover`, or the *Scan* button).
 
 ## Endpoints
 

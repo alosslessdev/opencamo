@@ -15,6 +15,7 @@ parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
+mdns-sd = "0.22"
 v4l = "0.14"
 
 [profile.release]

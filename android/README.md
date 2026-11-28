@@ -98,6 +98,12 @@ screen; stopping the server clears the flag and lets the device sleep again.
   `sensorRemosaicSupported`, `superResolutionPictureSize=[12000 9000]`) that are not exposed as
   Camera2 capabilities, so a normal app cannot request it.
 
+## Discovery
+
+While the server runs the app registers `_opencamo._tcp` with Android's `NsdManager`
+(TXT `ver=1`, `name=<model>`, port 47777), so desktop clients can find it without typing an IP.
+Registration is removed when the server stops.
+
 ## Exposure and metering
 
 - Automatic exposure: EV compensation slider (−2…+2 in 1/6 steps on this device), AE lock, and a
