@@ -1,5 +1,17 @@
 # opencamo wire protocol v1
 
+## Transport
+
+The phone runs an HTTP/1.1 server on TCP **47777**, bound to `0.0.0.0`: Wi-Fi, USB tethering and
+an `adb forward` reach the same instance simultaneously, so the protocol has no notion of a
+"mode". Clients choose the address:
+
+- Wi-Fi: the phone's LAN address, optionally discovered via `_opencamo._tcp` (below).
+- USB tethering (no adb): the `192.168.42.x` address the phone hands out over RNDIS.
+- USB via adb: `adb forward tcp:47777 tcp:47777` on the computer, then `127.0.0.1:47777`.
+
+Transport only changes latency/bandwidth; every endpoint behaves identically.
+
 The phone (Android) runs a small HTTP server on the LAN. The desktop connects to it.
 Transport: HTTP/1.1 over TCP, default port **47777**. All JSON is UTF-8.
 

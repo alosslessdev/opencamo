@@ -1,31 +1,57 @@
 # opencamo
 
-Open-source Camo Studio alternative for Linux: use an Android phone as a
-wireless webcam.
+Open-source Camo Studio alternative for Linux: use an Android phone as a webcam
+over Wi-Fi **or** USB.
 
 ```
-┌─────────────┐   HTTP/MJPEG over LAN    ┌──────────────────────┐
-│ Android app │ ───────────────────────► │ desktop app (Rust)   │
-│ CameraX +   │  /v1/capabilities        │ - egui preview       │
-│ MJPEG server│  /v1/stream (multipart)  │ - JPEG decode        │
-└─────────────┘                          │ - writes /dev/videoN │
-                                         │   (v4l2loopback)     │
-                                         └──────────────────────┘
-                                                    │
-                                          any V4L2 app sees a
-                                          normal webcam there
+┌──────────────────┐  HTTP/MJPEG over Wi-Fi, USB tethering or adb forward
+│ Android app      │ ──────────────────────────────────────────────┐
+│ Camera2 + mDNS + │  /v1/capabilities  /v1/stream (multipart)     │
+│ MJPEG server     │  /v1/snapshot /v1/focus /v1/exposure …        ▼
+└──────────────────┘                              ┌────────────────────────┐
+                                                  │ desktop app (Rust)     │
+                                                  │ - egui preview         │
+                                                  │ - JPEG decode          │
+                                                  │ - writes /dev/videoN   │
+                                                  │   (v4l2loopback)       │
+                                                  └────────────────────────┘
+                                                              │
+                                                  any V4L2 app sees a
+                                                  normal webcam there
 ```
 
 ## Components
 
 | dir         | what |
 |-------------|------|
-| `android/`  | Kotlin app: CameraX capture → MJPEG HTTP server on the phone (port 47777) |
+| `android/`  | Kotlin app: Camera2 capture → MJPEG HTTP server on the phone (port 47777), mDNS advertisement, torch/focus/exposure control |
 | `desktop/`  | Rust/egui app: connects to the phone, previews the stream, feeds a v4l2loopback `/dev/videoN` device |
 | `mcp/`      | MCP server: snapshots with a coordinate grid, focus (tap or distance), zoom, HDR |
 | `tools/`    | `mock_phone.py` — phone simulator for testing the desktop app without a phone |
 | `packaging/appimage` | recipe that builds `dist/opencamo-desktop-x86_64.AppImage` |
 | `PROTOCOL.md` | wire protocol both sides implement |
+
+## Transports: Wi-Fi or USB
+
+The phone binds `0.0.0.0:47777`, so **there is no mode to switch**: the same server answers on
+every interface at the same time. Pick whichever address the client should use.
+
+| Transport | Setup | Client address |
+|---|---|---|
+| Wi-Fi | Phone and computer on the same network (the app also advertises `_opencamo._tcp`, so the desktop finds it) | `192.168.x.y:47777` |
+| USB, no adb | Phone: *Settings → Hotspot & tethering → USB tethering*; the computer gets a `usb0`/RNDIS interface on `192.168.42.0/24` | the tether address (shown in the app, e.g. `192.168.42.129:47777`); desktop *Scan* probes it |
+| USB + adb | USB debugging authorized; desktop **USB (adb)** or `opencamo-desktop --usb` | `127.0.0.1:47777` via `adb forward tcp:47777 tcp:47777` |
+
+The app lists every address it can be reached at, tagged with its transport:
+
+```
+http://192.168.0.4:47777      (Wi-Fi)
+http://192.168.42.129:47777   (USB)
+```
+
+Switching transports is therefore only a client-side choice (IP vs localhost); nothing changes on
+the phone. USB tethering needs no adb; the adb path additionally removes the forward on
+*Disconnect*.
 
 ## Does this need DKMS?
 
