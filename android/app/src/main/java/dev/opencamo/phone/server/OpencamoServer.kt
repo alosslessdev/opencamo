@@ -94,6 +94,16 @@ class OpencamoServer(
         onClientsChanged(0)
     }
 
+    /** Applies a settings change made on the phone: restarts the camera and stream sessions. */
+    fun reconfigure(camera: CameraDescriptor, size: Size, fps: Int) {
+        synchronized(streamLock) {
+            closeAllStreamSessions()
+            currentConfig = StreamConfig(camera, size, fps)
+        }
+        streamController.configure(camera, size, fps)
+        onClientsChanged(0)
+    }
+
     fun clientCount(): Int = streamSessions.size
 
     fun deliveredCount(): Long = deliveredFrames.get()

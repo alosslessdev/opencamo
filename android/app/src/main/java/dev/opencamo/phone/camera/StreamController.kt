@@ -129,8 +129,10 @@ enum class MeteringMode {
  */
 class StreamController(
     context: Context,
-    private val displayRotationDegrees: Int,
+    displayRotationDegrees: Int,
 ) {
+    @Volatile
+    private var displayRotationDegrees: Int = displayRotationDegrees
     val hub = FrameHub()
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -140,7 +142,12 @@ class StreamController(
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    /** Guards against callbacks from a session that has already been replaced. */
+    private var sessionGeneration = 0
     private var reader: ImageReader? = null
+    /** Preview surface the current session was configured with (requests must match it). */
+    @Volatile
+    private var sessionPreviewSurface: Surface? = null
     private var previewSurface: Surface? = null
     private var current: ActiveConfig? = null
 
@@ -187,7 +194,7 @@ class StreamController(
         val camera: CameraDescriptor,
         val size: Size,
         val fps: Int,
-        val rotation: Int,
+        @Volatile var rotation: Int,
         val epoch: Long,
     ) {
         /** True when the size is only available as a HAL JPEG (full-resolution sensor mode). */
@@ -277,6 +284,20 @@ class StreamController(
         config.zoom = clamped
         handler.post { reissueRepeating(config) }
         return clamped
+    }
+
+    /** Display rotation changed (device turned): recompute the upright rotation and rebind. */
+    fun setDisplayRotation(degrees: Int) {
+        if (degrees == displayRotationDegrees) return
+        displayRotationDegrees = degrees
+        handler.post {
+            val config = current ?: return@post
+            val rotation = computeRotation(config.camera)
+            if (rotation == config.rotation) return@post
+            config.rotation = rotation
+            hub.clear()
+            startSession(config)
+        }
     }
 
     fun activeCamera(): CameraDescriptor? = current?.camera
@@ -711,6 +732,7 @@ class StreamController(
     }
 
     private fun createSession(dev: CameraDevice, config: ActiveConfig) {
+        val generation = ++sessionGeneration
         runCatching { session?.stopRepeating() }
         runCatching { session?.close() }
         session = null
@@ -734,19 +756,28 @@ class StreamController(
         newReader.setOnImageAvailableListener({ r -> onImageAvailable(r, config.epoch) }, handler)
         reader = newReader
 
+        val preview = previewSurface?.takeIf { it.isValid }
+        sessionPreviewSurface = preview
         val surfaces = buildList {
-            previewSurface?.takeIf { it.isValid }?.let { add(it) }
+            preview?.let { add(it) }
             add(newReader.surface)
         }
         try {
             dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(newSession: CameraCaptureSession) {
-                    if (released) {
+                    if (released || generation != sessionGeneration) {
                         newSession.close()
                         return
                     }
                     session = newSession
-                    val request = buildRepeatingRequest(dev, config)
+                    // Build the request from the surfaces this session was configured with: the
+                    // fields may already point at a newer reader/preview from a follow-up call.
+                    val request = buildRepeatingRequest(
+                        dev,
+                        config,
+                        target = newReader.surface,
+                        preview = preview,
+                    )
                     if (request == null) {
                         lastError = "cannot build capture request"
                         return
@@ -761,10 +792,13 @@ class StreamController(
                 }
 
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
+                    runCatching { failed.close() }
+                    if (generation != sessionGeneration) return
                     if (surfaces.size > 1) {
                         // Preview + analysis may exceed the device's stream budget; retry alone.
                         Log.w(TAG, "session with preview failed, retrying without preview")
                         previewSurface = null
+                        sessionPreviewSurface = null
                         createSession(dev, config)
                     } else {
                         val message = "capture session configuration failed"
@@ -780,8 +814,13 @@ class StreamController(
         }
     }
 
-    private fun buildRepeatingRequest(dev: CameraDevice, config: ActiveConfig): CaptureRequest? {
-        val target = reader?.surface ?: return null
+    private fun buildRepeatingRequest(
+        dev: CameraDevice,
+        config: ActiveConfig,
+        target: Surface? = reader?.surface,
+        preview: Surface? = sessionPreviewSurface,
+    ): CaptureRequest? {
+        val targetSurface = target ?: return null
         return try {
             val template = if (config.jpegOnly) {
                 CameraDevice.TEMPLATE_STILL_CAPTURE
@@ -789,8 +828,8 @@ class StreamController(
                 CameraDevice.TEMPLATE_PREVIEW
             }
             val builder = dev.createCaptureRequest(template)
-            builder.addTarget(target)
-            previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
+            builder.addTarget(targetSurface)
+            preview?.takeIf { it.isValid }?.let { builder.addTarget(it) }
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             config.camera.aeRangeFor(config.fps)?.let {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
@@ -1075,7 +1114,7 @@ class StreamController(
             buildRepeatingRequest(dev, config)?.let { ses.setRepeatingRequest(it, focusTrace, handler) }
             val builder = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(target)
-            previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
+            sessionPreviewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
             config.camera.aeRangeFor(config.fps)?.let {

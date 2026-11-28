@@ -77,6 +77,15 @@ class CameraRepository(private val context: Context) {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val listed = cameraManager.cameraIdList.toSet()
         val ids = LinkedHashSet<String>(listed)
+        // Logical multi-cameras can name physical sensors; include any that resolve on their own.
+        for (id in listed) {
+            runCatching {
+                cameraManager.getCameraCharacteristics(id).physicalCameraIds
+            }.getOrNull()?.forEach { physical ->
+                runCatching { cameraManager.getCameraCharacteristics(physical) }
+                    .onSuccess { ids.add(physical) }
+            }
+        }
 
         // Probe past the listed ids: some devices expose extra (unlisted) sensors.
         var misses = 0
@@ -266,7 +275,7 @@ class CameraRepository(private val context: Context) {
     companion object {
         private const val TAG = "CameraRepository"
         private const val PROBE_MISS_LIMIT = 3
-        private const val PROBE_ID_LIMIT = 16
+        private const val PROBE_ID_LIMIT = 32
         private val STANDARD_RATES = listOf(15, 20, 24, 30, 50, 60, 90, 120)
 
         /**

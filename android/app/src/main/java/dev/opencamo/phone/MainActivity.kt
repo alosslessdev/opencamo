@@ -2,7 +2,9 @@ package dev.opencamo.phone
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -13,13 +15,13 @@ import android.util.Log
 import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -28,17 +30,18 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import dev.opencamo.phone.camera.CameraDescriptor
 import dev.opencamo.phone.camera.CameraRepository
+import dev.opencamo.phone.camera.FocusLockPolicy
 import dev.opencamo.phone.camera.MeteringMode
 import dev.opencamo.phone.camera.StreamController
 import dev.opencamo.phone.server.OpencamoServer
-import dev.opencamo.phone.ui.AspectFrameLayout
+import dev.opencamo.phone.ui.PreviewLayout
 import dev.opencamo.phone.ui.FocusRingView
 import java.io.IOException
 import java.util.concurrent.Executors
 
 /**
- * Single activity: live preview with tap-to-focus, camera/resolution/fps pickers, start/stop for the
- * HTTP server, and live status (clients, delivered fps, measured fps, active configuration).
+ * Single activity: live preview with tap-to-focus, camera/resolution/fps pickers that apply while
+ * the server is running, focus and exposure controls, and live status.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -48,19 +51,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fpsSpinner: Spinner
     private lateinit var toggleButton: Button
     private lateinit var statusText: TextView
-    private lateinit var previewContainer: AspectFrameLayout
-    private lateinit var previewView: SurfaceView
+    private lateinit var previewContainer: PreviewLayout
+    private lateinit var idlePanel: View
+    private lateinit var previewView: TextureView
     private lateinit var focusRing: FocusRingView
     private lateinit var focusSeek: SeekBar
     private lateinit var focusDistanceText: TextView
     private lateinit var autoFocusButton: Button
+    private lateinit var focusLockButton: Button
     private lateinit var exposureSeek: SeekBar
     private lateinit var exposureText: TextView
     private lateinit var exposureAutoButton: Button
     private lateinit var meteringSpinner: Spinner
-    private lateinit var focusLockButton: Button
-    private var evLower = 0
-    private var evStep = 0f
+    private lateinit var lockOrientation: CheckBox
+    private lateinit var settingsPanel: View
+    private lateinit var settingsButton: Button
 
     /** Shown in the status area so a stale sideload is obvious at a glance. */
     private val buildLabel: String by lazy {
@@ -74,15 +79,22 @@ class MainActivity : AppCompatActivity() {
     private val enumerationExecutor =
         Executors.newSingleThreadExecutor { r -> Thread(r, "opencamo-enumerate") }
     private val uiHandler = Handler(Looper.getMainLooper())
+    private lateinit var displayManager: android.hardware.display.DisplayManager
 
     private var cameras: List<CameraDescriptor> = emptyList()
     private var resolutions: List<ResolutionChoice> = emptyList()
+    private var bindingUi = false
+    private var lastDisplayRotation = -1
+    private var previewSurfaceObject: Surface? = null
     private var server: OpencamoServer? = null
     private var controller: StreamController? = null
 
     private var lastDelivered = 0L
     private var lastTickAt = 0L
     private var shownFps = 0
+
+    private var evLower = 0
+    private var evStep = 0f
 
     private data class ResolutionChoice(val size: Size, val jpegOnly: Boolean) {
         val label: String get() = "${size.width} x ${size.height}" + if (jpegOnly) " (JPEG)" else ""
@@ -113,6 +125,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val displayListener = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) = onDisplayRotationChanged()
+    }
+
+    // ------------------------------------------------------------------------------- lifecycle
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -124,17 +144,119 @@ class MainActivity : AppCompatActivity() {
         toggleButton = findViewById(R.id.button_toggle)
         statusText = findViewById(R.id.text_status)
         previewContainer = findViewById(R.id.preview_container)
+        idlePanel = findViewById(R.id.idle_panel)
         previewView = findViewById(R.id.preview_view)
         focusRing = findViewById(R.id.focus_ring)
         focusSeek = findViewById(R.id.seek_focus)
         focusDistanceText = findViewById(R.id.text_focus_distance)
         autoFocusButton = findViewById(R.id.button_autofocus)
+        focusLockButton = findViewById(R.id.button_focus_lock)
         exposureSeek = findViewById(R.id.seek_exposure)
         exposureText = findViewById(R.id.text_exposure)
         exposureAutoButton = findViewById(R.id.button_exposure_auto)
-        focusLockButton = findViewById(R.id.button_focus_lock)
         meteringSpinner = findViewById(R.id.spinner_metering)
-        meteringSpinner.adapter = spinnerAdapter(listOf("Point (focus point)", "Whole scene", "Highlights"))
+        lockOrientation = findViewById(R.id.check_lock_orientation)
+        settingsPanel = findViewById(R.id.settings_panel)
+        settingsButton = findViewById(R.id.button_settings)
+
+        Log.i(TAG, "opencamo $buildLabel started")
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as
+            android.hardware.display.DisplayManager
+        lastDisplayRotation = displayRotationDegrees()
+
+        addressText.text = serverAddress()
+        toggleButton.setOnClickListener { onToggleClicked() }
+        settingsButton.setOnClickListener {
+            settingsPanel.visibility =
+                if (settingsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        lockOrientation.setOnCheckedChangeListener { _, checked ->
+            requestedOrientation = if (checked) {
+                // Pin the current orientation so the stream keeps its aspect until unlocked.
+                when (displayRotationDegrees()) {
+                    90, 270 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                }
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+        wirePickers()
+        wirePreview()
+        wireFocusControls()
+        wireExposureControls()
+
+        // The camera list is refreshed in onResume() (also on the first launch).
+    }
+
+    override fun onResume() {
+        super.onResume()
+        displayManager.registerDisplayListener(displayListener, uiHandler)
+        addressText.text = serverAddress()
+        if (server == null) {
+            refreshCameras()
+        }
+    }
+
+    override fun onPause() {
+        displayManager.unregisterDisplayListener(displayListener)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(statusTicker)
+        stopServer()
+        enumerationExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------------------------- pickers
+
+    private fun wirePickers() {
+        cameraSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                if (bindingUi) return
+                cameras.getOrNull(position)?.let { populateResolutionSpinners(it) }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        val resolutionListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                if (bindingUi) return
+                val camera = selectedCamera() ?: return
+                updatePreviewAspect(camera, resolutions.getOrNull(position)?.size)
+                applyLiveConfig()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        resolutionSpinner.onItemSelectedListener = resolutionListener
+        fpsSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                if (bindingUi) return
+                applyLiveConfig()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        meteringSpinner.adapter =
+            spinnerAdapter(listOf("Point (focus point)", "Whole scene", "Highlights"))
         meteringSpinner.setSelection(0, false)
         meteringSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
@@ -143,6 +265,7 @@ class MainActivity : AppCompatActivity() {
                 position: Int,
                 id: Long,
             ) {
+                if (bindingUi) return
                 val mode = when (position) {
                     1 -> MeteringMode.SCENE
                     2 -> MeteringMode.HIGHLIGHT
@@ -153,131 +276,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
-
-        Log.i(TAG, "opencamo $buildLabel started")
-        addressText.text = serverAddress()
-        toggleButton.setOnClickListener { onToggleClicked() }
-        cameraSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long,
-            ) {
-                cameras.getOrNull(position)?.let { populateResolutionSpinners(it) }
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-
-        previewView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                controller?.attachPreview(holder.surface)
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                controller?.attachPreview(null)
-            }
-        })
-
-        previewContainer.setOnTouchListener { view, event ->
-            // Claim the gesture on DOWN, otherwise the ScrollView swallows it and UP never arrives.
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> true
-                MotionEvent.ACTION_UP -> {
-                    val active = controller
-                    val camera = active?.activeCamera()
-                    if (active == null || camera == null) {
-                        statusText.setText(R.string.start_to_focus)
-                        return@setOnTouchListener true
-                    }
-                    val nx = (event.x / view.width).coerceIn(0f, 1f).toDouble()
-                    val ny = (event.y / view.height).coerceIn(0f, 1f).toDouble()
-                    active.focusAt(nx, ny)
-                    focusRing.show(event.x, event.y)
-                    focusSeek.progress = 0
-                    focusDistanceText.setText(R.string.focus_distance_auto)
-                    statusText.text = buildString {
-                        append("Focus/AE at ${"%.0f".format(nx * 100)}%, ${"%.0f".format(ny * 100)}%")
-                        if (!camera.autoFocus) append(" (exposure only — this camera is fixed focus)")
-                    }
-                    true
-                }
-
-                else -> true
-            }
-        }
-
-        focusSeek.max = FOCUS_SEEK_STEPS
-        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val max = controller?.activeCamera()?.minFocusDistance ?: return
-                if (max <= 0f) return
-                val diopters = max * progress / FOCUS_SEEK_STEPS
-                controller?.setFocusDistance(diopters)
-                focusDistanceText.text = focusLabel(diopters)
-            }
-
-            override fun onStartTrackingTouch(bar: SeekBar) = Unit
-            override fun onStopTrackingTouch(bar: SeekBar) = Unit
-        })
-        focusLockButton.setOnClickListener {
-            val active = controller ?: return@setOnClickListener
-            val lock = !active.focusLocked()
-            active.setFocusLock(lock)
-            if (lock) active.setFocusLockPolicy(dev.opencamo.phone.camera.FocusLockPolicy.ALWAYS)
-            focusLockButton.setText(if (lock) R.string.unlock_focus else R.string.lock_focus)
-        }
-        autoFocusButton.setOnClickListener {
-            controller?.focusAuto()
-            controller?.setFocusLockPolicy(dev.opencamo.phone.camera.FocusLockPolicy.IMPLICIT)
-            focusSeek.progress = 0
-            focusDistanceText.setText(R.string.focus_distance_auto)
-            focusLockButton.setText(R.string.lock_focus)
-        }
-        focusSeek.isEnabled = false
-        autoFocusButton.isEnabled = false
-        exposureSeek.isEnabled = false
-        exposureAutoButton.isEnabled = false
-        exposureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val index = evLower + progress
-                val applied = controller?.setExposureCompensation(index * evStep) ?: return
-                exposureText.text = getString(R.string.exposure_value, applied)
-            }
-
-            override fun onStartTrackingTouch(bar: SeekBar) = Unit
-            override fun onStopTrackingTouch(bar: SeekBar) = Unit
-        })
-        exposureAutoButton.setOnClickListener {
-            controller?.exposureAuto()
-            exposureSeek.progress = -evLower
-            exposureText.setText(R.string.exposure_auto_label)
-        }
-
-        // The camera list is refreshed in onResume() (also on the first launch).
     }
-
-    override fun onResume() {
-        super.onResume()
-        addressText.text = serverAddress()
-        if (server == null) {
-            refreshCameras()
-        }
-    }
-
-    override fun onDestroy() {
-        uiHandler.removeCallbacks(statusTicker)
-        stopServer()
-        enumerationExecutor.shutdownNow()
-        super.onDestroy()
-    }
-
-    // ------------------------------------------------------------------------ camera list UI
 
     /** Re-queries the camera list in the background and repopulates the pickers. */
     private fun refreshCameras() {
@@ -304,6 +303,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun populateCameraSpinner(previous: CameraDescriptor?) {
+        bindingUi = true
         cameraSpinner.adapter = spinnerAdapter(cameras.map { it.label })
         val index = if (previous != null) {
             cameras.indexOfFirst { it.id == previous.id }
@@ -311,16 +311,21 @@ class MainActivity : AppCompatActivity() {
             cameras.indexOfFirst { it.id == "back" }
         }
         cameraSpinner.setSelection(if (index >= 0) index else 0)
+        bindingUi = false
+        cameras.getOrNull(if (index >= 0) index else 0)?.let { populateResolutionSpinners(it) }
     }
 
     private fun populateResolutionSpinners(camera: CameraDescriptor) {
+        bindingUi = true
         resolutions = camera.sizes.map { ResolutionChoice(it, jpegOnly = false) } +
             camera.jpegSizes.map { ResolutionChoice(it, jpegOnly = true) }
         resolutionSpinner.adapter = spinnerAdapter(resolutions.map { it.label })
         fpsSpinner.adapter = spinnerAdapter(camera.fpsRates.map { "$it fps" })
         val preferred = camera.fpsRates.indexOf(DEFAULT_FPS)
         fpsSpinner.setSelection(if (preferred >= 0) preferred else camera.fpsRates.size - 1)
+        bindingUi = false
         updatePreviewAspect(camera, resolutions.firstOrNull()?.size)
+        applyLiveConfig()
     }
 
     private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =
@@ -328,7 +333,176 @@ class MainActivity : AppCompatActivity() {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
 
-    // -------------------------------------------------------------------------- server control
+    // ---------------------------------------------------------------------------------- preview
+
+    private fun wirePreview() {
+        previewView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                releasePreviewSurface()
+                previewSurfaceObject = Surface(texture)
+                controller?.attachPreview(previewSurfaceObject)
+            }
+
+            override fun onSurfaceTextureSizeChanged(
+                texture: SurfaceTexture,
+                width: Int,
+                height: Int,
+            ) = Unit
+
+            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                controller?.attachPreview(null)
+                releasePreviewSurface()
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+        }
+
+        previewContainer.setOnTouchListener { view, event ->
+            // Claim the gesture on DOWN, otherwise the ScrollView swallows it and UP never arrives.
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> true
+                MotionEvent.ACTION_UP -> {
+                    val active = controller
+                    val camera = active?.activeCamera()
+                    if (active == null || camera == null) {
+                        statusText.setText(R.string.start_to_focus)
+                        return@setOnTouchListener true
+                    }
+                    val bounds = previewContainer.imageBounds()
+                    if (bounds.width() <= 0f || bounds.height() <= 0f ||
+                        !bounds.contains(event.x, event.y)
+                    ) {
+                        return@setOnTouchListener true
+                    }
+                    val nx = ((event.x - bounds.left) / bounds.width()).coerceIn(0f, 1f).toDouble()
+                    val ny = ((event.y - bounds.top) / bounds.height()).coerceIn(0f, 1f).toDouble()
+                    active.focusAt(nx, ny)
+                    focusRing.show(event.x, event.y)
+                    statusText.text = buildString {
+                        append("Focus/AE at ${"%.0f".format(nx * 100)}%, ${"%.0f".format(ny * 100)}%")
+                        if (!camera.autoFocus) append(" (exposure only — this camera is fixed focus)")
+                    }
+                    focusSeek.progress = 0
+                    focusDistanceText.setText(R.string.focus_distance_auto)
+                    true
+                }
+
+                else -> true
+            }
+        }
+    }
+
+    /** Keeps the preview and the stream upright while the device is rotated. */
+    private fun onDisplayRotationChanged() {
+        val rotation = displayRotationDegrees()
+        if (rotation == lastDisplayRotation) return
+        lastDisplayRotation = rotation
+        val camera = selectedCamera() ?: return
+        updatePreviewAspect(camera, controller?.activeSize() ?: resolutions.firstOrNull()?.size)
+        controller?.setDisplayRotation(rotation)
+    }
+
+    private fun releasePreviewSurface() {
+        previewSurfaceObject?.release()
+        previewSurfaceObject = null
+    }
+
+    private fun displayRotationDegrees(): Int =
+        when (@Suppress("DEPRECATION") display?.rotation ?: Surface.ROTATION_0) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+
+    /**
+     * The TextureView keeps the sensor aspect and is rotated as a view, so the image is never
+     * stretched; the container itself is sized to the upright aspect.
+     */
+    private fun updatePreviewAspect(camera: CameraDescriptor, size: Size?) {
+        val target = size ?: camera.largestSize
+        val rotation = (camera.sensorOrientation - displayRotationDegrees() + 360) % 360
+        val displayedWidth = if (rotation % 180 == 0) target.width else target.height
+        val displayedHeight = if (rotation % 180 == 0) target.height else target.width
+        // The buffer keeps the sensor aspect; rotation swaps it for display, so a 4:3 stream
+        // becomes 3:4 in portrait exactly like a camera app.
+        previewContainer.imageAspect = target.width.toFloat() / target.height
+        previewContainer.childRotation = rotation
+        applyPreviewBufferSize(camera, target)
+    }
+
+    /**
+     * Keeps the preview stream small (the view upscales it): a 12 MP analysis stream plus a
+     * screen-sized preview exceeds this HAL's stream budget.
+     */
+    private fun applyPreviewBufferSize(camera: CameraDescriptor, size: Size) {
+        val texture = previewView.surfaceTexture ?: return
+        val longEdge = maxOf(size.width, size.height).toFloat()
+        val scale = if (longEdge > PREVIEW_MAX_EDGE) PREVIEW_MAX_EDGE / longEdge else 1f
+        val bufferWidth = (size.width * scale).toInt().coerceAtLeast(2)
+        val bufferHeight = (size.height * scale).toInt().coerceAtLeast(2)
+        texture.setDefaultBufferSize(bufferWidth, bufferHeight)
+    }
+
+    // ------------------------------------------------------------------------------ focus & expo
+
+    private fun wireFocusControls() {
+        focusSeek.max = FOCUS_SEEK_STEPS
+        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val max = controller?.activeCamera()?.minFocusDistance ?: return
+                if (max <= 0f) return
+                val diopters = max * progress / FOCUS_SEEK_STEPS
+                controller?.setFocusDistance(diopters)
+                focusDistanceText.text = focusLabel(diopters)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        autoFocusButton.setOnClickListener {
+            controller?.focusAuto()
+            controller?.setFocusLockPolicy(FocusLockPolicy.IMPLICIT)
+            focusSeek.progress = 0
+            focusDistanceText.setText(R.string.focus_distance_auto)
+            focusLockButton.setText(R.string.lock_focus)
+        }
+        focusLockButton.setOnClickListener {
+            val active = controller ?: return@setOnClickListener
+            val lock = !active.focusLocked()
+            active.setFocusLock(lock)
+            if (lock) active.setFocusLockPolicy(FocusLockPolicy.ALWAYS)
+            focusLockButton.setText(if (lock) R.string.unlock_focus else R.string.lock_focus)
+        }
+        focusSeek.isEnabled = false
+        autoFocusButton.isEnabled = false
+        focusLockButton.isEnabled = false
+    }
+
+    private fun wireExposureControls() {
+        exposureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val index = evLower + progress
+                val applied = controller?.setExposureCompensation(index * evStep) ?: return
+                exposureText.text = getString(R.string.exposure_value, applied)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        exposureAutoButton.setOnClickListener {
+            controller?.exposureAuto()
+            exposureSeek.progress = -evLower
+            exposureText.setText(R.string.exposure_auto_label)
+        }
+        exposureSeek.isEnabled = false
+        exposureAutoButton.isEnabled = false
+    }
+
+    // --------------------------------------------------------------------------- server control
 
     private fun onToggleClicked() {
         if (server != null) {
@@ -383,14 +557,25 @@ class MainActivity : AppCompatActivity() {
 
         server = newServer
         controller = newController
-        if (previewView.holder.surface?.isValid == true) {
-            newController.attachPreview(previewView.holder.surface)
+        releasePreviewSurface()
+        previewView.surfaceTexture?.let {
+            applyPreviewBufferSize(camera, choice.size)
+            previewSurfaceObject = Surface(it)
+            newController.attachPreview(previewSurfaceObject)
         }
         newController.configure(camera, choice.size, fps)
         updatePreviewAspect(camera, choice.size)
+
+        // Settings stay live: changing them restarts the camera session in place.
+        previewContainer.visibility = View.VISIBLE
+        idlePanel.visibility = View.GONE
+        settingsPanel.visibility = View.GONE
+        toggleButton.setText(R.string.stop_camera)
         focusSeek.isEnabled = camera.minFocusDistance > 0f
         autoFocusButton.isEnabled = camera.autoFocus
+        focusLockButton.isEnabled = camera.autoFocus
         focusDistanceText.setText(R.string.focus_distance_auto)
+
         val evRange = camera.evRange
         val exposureSupported = evRange != null && camera.evStep > 0f
         exposureSeek.isEnabled = exposureSupported
@@ -400,14 +585,8 @@ class MainActivity : AppCompatActivity() {
             evStep = camera.evStep
             exposureSeek.max = (evRange.upper - evRange.lower).coerceAtLeast(0)
             exposureSeek.progress = -evRange.lower
-            exposureSeek.contentDescription = "EV ${evRange.lower * camera.evStep} .. ${evRange.upper * camera.evStep}"
         }
         exposureText.setText(R.string.exposure_auto_label)
-
-        cameraSpinner.isEnabled = false
-        resolutionSpinner.isEnabled = false
-        fpsSpinner.isEnabled = false
-        toggleButton.setText(R.string.stop)
 
         lastDelivered = 0L
         lastTickAt = SystemClock.elapsedRealtime()
@@ -424,32 +603,32 @@ class MainActivity : AppCompatActivity() {
         controller?.release()
         controller = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        cameraSpinner.isEnabled = true
-        resolutionSpinner.isEnabled = true
-        fpsSpinner.isEnabled = true
         focusSeek.isEnabled = false
         autoFocusButton.isEnabled = false
+        focusLockButton.isEnabled = false
         exposureSeek.isEnabled = false
         exposureAutoButton.isEnabled = false
-        exposureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val index = evLower + progress
-                val applied = controller?.setExposureCompensation(index * evStep) ?: return
-                exposureText.text = getString(R.string.exposure_value, applied)
-            }
-
-            override fun onStartTrackingTouch(bar: SeekBar) = Unit
-            override fun onStopTrackingTouch(bar: SeekBar) = Unit
-        })
-        exposureAutoButton.setOnClickListener {
-            controller?.exposureAuto()
-            exposureSeek.progress = -evLower
-            exposureText.setText(R.string.exposure_auto_label)
-        }
         focusDistanceText.setText(R.string.focus_distance_auto)
-        toggleButton.setText(R.string.start)
+        exposureText.setText(R.string.exposure_auto_label)
+        focusLockButton.setText(R.string.lock_focus)
+        previewContainer.visibility = View.GONE
+        idlePanel.visibility = View.VISIBLE
+        settingsPanel.visibility = View.GONE
+        toggleButton.setText(R.string.start_camera)
         shownFps = 0
+        updateStatus()
+    }
+
+    /** Pushes the current picker state into the running session (no stop/start needed). */
+    private fun applyLiveConfig() {
+        val activeServer = server ?: return
+        val camera = selectedCamera() ?: return
+        val choice = selectedResolution(camera) ?: return
+        val fps = selectedFps(camera)
+        updatePreviewAspect(camera, choice.size)
+        activeServer.reconfigure(camera, choice.size, fps)
+        lastDelivered = activeServer.deliveredCount()
+        lastTickAt = SystemClock.elapsedRealtime()
         updateStatus()
     }
 
@@ -494,22 +673,6 @@ class MainActivity : AppCompatActivity() {
     private fun selectedFps(camera: CameraDescriptor): Int =
         camera.fpsRates.getOrNull(fpsSpinner.selectedItemPosition) ?: DEFAULT_FPS
 
-    private fun updatePreviewAspect(camera: CameraDescriptor, size: Size?) {
-        val target = size ?: camera.largestSize
-        val rotation = (camera.sensorOrientation - displayRotationDegrees() + 360) % 360
-        val displayedWidth = if (rotation % 180 == 0) target.width else target.height
-        val displayedHeight = if (rotation % 180 == 0) target.height else target.width
-        previewContainer.aspect = displayedHeight.toFloat() / displayedWidth
-    }
-
-    private fun displayRotationDegrees(): Int =
-        when (@Suppress("DEPRECATION") display?.rotation ?: Surface.ROTATION_0) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-
     private fun serverAddress(): String =
         "http://${deviceIpAddress()}:${OpencamoServer.DEFAULT_PORT}"
 
@@ -528,5 +691,6 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_FPS = 30
         private const val TICK_INTERVAL_MS = 1000L
         private const val FOCUS_SEEK_STEPS = 1000
+        private const val PREVIEW_MAX_EDGE = 1024f
     }
 }
