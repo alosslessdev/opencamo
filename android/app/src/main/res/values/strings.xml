@@ -10,9 +10,9 @@
     <string name="no_cameras">No cameras available on this device.</string>
     <string name="focus_hint">Tap the preview to focus and meter exposure there.</string>
     <string name="focus_distance_auto">Focus: auto (tap preview to focus)</string>
-    <string name="auto_focus">Auto</string>
+    <string name="auto_focus">AF auto</string>
     <string name="auto">Auto</string>
-    <string name="lock_focus">Lock focus</string>
+    <string name="lock_focus">Lock</string>
     <string name="unlock_focus">Unlock</string>
     <string name="exposure_auto_label">Exposure: auto</string>
     <string name="exposure_value">Exposure: %1$+.1f EV</string>

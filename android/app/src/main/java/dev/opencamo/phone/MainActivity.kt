@@ -3,6 +3,7 @@ package dev.opencamo.phone
 import android.Manifest
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -482,14 +483,14 @@ class MainActivity : AppCompatActivity() {
             controller?.setFocusLockPolicy(FocusLockPolicy.IMPLICIT)
             focusSeek.progress = 0
             focusDistanceText.setText(R.string.focus_distance_auto)
-            focusLockButton.setText(R.string.lock_focus)
+            refreshToggleStates()
         }
         focusLockButton.setOnClickListener {
             val active = controller ?: return@setOnClickListener
             val lock = !active.focusLocked()
             active.setFocusLock(lock)
             if (lock) active.setFocusLockPolicy(FocusLockPolicy.ALWAYS)
-            focusLockButton.setText(if (lock) R.string.unlock_focus else R.string.lock_focus)
+            refreshToggleStates()
         }
         focusSeek.isEnabled = false
         autoFocusButton.isEnabled = false
@@ -512,6 +513,7 @@ class MainActivity : AppCompatActivity() {
             controller?.exposureAuto()
             exposureSeek.progress = -evLower
             exposureText.setText(R.string.exposure_auto_label)
+            refreshToggleStates()
         }
         exposureSeek.isEnabled = false
         exposureAutoButton.isEnabled = false
@@ -581,6 +583,7 @@ class MainActivity : AppCompatActivity() {
         idlePanel.visibility = View.GONE
         settingsPanel.visibility = View.GONE
         toggleButton.setText(R.string.stop_camera)
+        refreshToggleStates()
         focusSeek.isEnabled = camera.minFocusDistance > 0f
         autoFocusButton.isEnabled = camera.autoFocus
         focusLockButton.isEnabled = camera.autoFocus
@@ -642,6 +645,26 @@ class MainActivity : AppCompatActivity() {
         updateStatus()
     }
 
+    /** Tints a bar button so its on/off state is visible at a glance. */
+    private fun styleToggle(button: Button, active: Boolean) {
+        button.backgroundTintList = ColorStateList.valueOf(
+            if (active) TOGGLE_ON_COLOR else TOGGLE_OFF_COLOR,
+        )
+    }
+
+    private fun refreshToggleStates() {
+        val active = controller
+        val locked = active?.focusLocked() ?: false
+        val manualFocus = active?.manualFocus() != null
+        styleToggle(focusLockButton, locked)
+        focusLockButton.setText(if (locked) R.string.unlock_focus else R.string.lock_focus)
+        styleToggle(autoFocusButton, active != null && !locked && !manualFocus)
+        val exposure = active?.exposureState()
+        val manualExposure = exposure?.get("manual") == true
+        val aeLocked = exposure?.get("lock") == true
+        styleToggle(exposureAutoButton, active != null && !manualExposure && !aeLocked)
+    }
+
     private fun updateStatus() {
         val activeServer = server
         if (activeServer == null) {
@@ -664,6 +687,7 @@ class MainActivity : AppCompatActivity() {
             "Clients connected: ${activeServer.clientCount()}\n" +
             "Delivered: $shownFps fps\n" +
             "Active: $config"
+        refreshToggleStates()
     }
 
     private fun focusLabel(diopters: Float): String {
@@ -702,5 +726,7 @@ class MainActivity : AppCompatActivity() {
         private const val TICK_INTERVAL_MS = 1000L
         private const val FOCUS_SEEK_STEPS = 1000
         private const val PREVIEW_MAX_EDGE = 1280
+        private const val TOGGLE_ON_COLOR = 0xFF2E7D32.toInt()
+        private const val TOGGLE_OFF_COLOR = 0x33FFFFFF.toInt()
     }
 }
