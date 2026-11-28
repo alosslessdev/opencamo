@@ -28,6 +28,20 @@ Only standard crates are used otherwise: `eframe`/`egui` (UI), `ureq` (HTTP),
 `serde`/`serde_json` (capabilities JSON), `image` (JPEG decode), `v4l`
 (v4l2 ioctls), `crossbeam-channel`, `parking_lot`, `anyhow`.
 
+## AppImage
+
+```sh
+packaging/appimage/build.sh              # cargo build --release + package
+packaging/appimage/build.sh --no-build   # reuse desktop/target/release/opencamo-desktop
+```
+
+Output: `dist/opencamo-desktop-x86_64.AppImage` (binary + desktop entry + icon; system libraries
+such as glibc, Wayland/X11 and OpenGL come from the host, as AppImage expects).
+
+Run it as-is on systems with FUSE, or with `--appimage-extract-and-run` where FUSE is missing.
+`dist/` is a build directory and is not committed; `appimagetool` is downloaded into it on first
+use.
+
 ## v4l2loopback setup (Arch Linux)
 
 To make the phone camera visible to browsers/`/dev/video*` consumers:

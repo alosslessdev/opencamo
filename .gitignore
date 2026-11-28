@@ -15,3 +15,6 @@ android/.cxx/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# AppImage build output
+dist/

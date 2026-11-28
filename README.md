@@ -24,6 +24,7 @@ wireless webcam.
 | `desktop/`  | Rust/egui app: connects to the phone, previews the stream, feeds a v4l2loopback `/dev/videoN` device |
 | `mcp/`      | MCP server: snapshots with a coordinate grid, focus (tap or distance), zoom, HDR |
 | `tools/`    | `mock_phone.py` — phone simulator for testing the desktop app without a phone |
+| `packaging/appimage` | recipe that builds `dist/opencamo-desktop-x86_64.AppImage` |
 | `PROTOCOL.md` | wire protocol both sides implement |
 
 ## Does this need DKMS?

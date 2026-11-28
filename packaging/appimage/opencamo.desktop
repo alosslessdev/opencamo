@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=opencamo
+GenericName=Phone webcam
+Comment=Use an Android phone as a webcam over the LAN
+Exec=opencamo-desktop
+Icon=opencamo
+Terminal=false
+Categories=AudioVideo;Video;Graphics;
+Keywords=camera;webcam;android;mjpeg;v4l2;
+StartupWMClass=opencamo-desktop
