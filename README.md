@@ -51,6 +51,13 @@ every interface at the same time. Pick whichever address the client should use.
    The computer then shows a new network interface on `192.168.42.0/24`.
 4. In the desktop press **Scan**, pick the phone, Connect.
 
+Some ROMs only bring the RNDIS link up when mobile data is active, and the tether subnet varies
+(`192.168.42.x`, `172.16.42.x`, `192.168.157.x`, …): the computer must end up on the **same**
+subnet as the phone's tether interface, and the app shows the exact address to use. If the host
+never gets a lease or ARP fails both ways, the tether data path is not up on that ROM — use the
+adb forward below instead, which works over the same cable (verified on the Honor MTN-NX3:
+tethering's RNDIS answered no ARP, `adb forward` served the stream immediately).
+
 This works when Wi-Fi fails or is off entirely, including when the phone is on **mobile data**:
 tethering turns the USB cable into a network link, and the stream itself travels over that link
 (host ↔ phone), not over the cellular connection. Switch back by turning USB tethering off and
