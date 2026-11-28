@@ -11,34 +11,6 @@ pub struct Capabilities {
     pub app: String,
     pub version: String,
     pub device_name: String,
-    pub cameras: Vec<Camera>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Camera {
-    pub id: String,
-    pub label: String,
-    pub resolutions: Vec<Resolution>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Resolution {
-    pub width: u32,
-    pub height: u32,
-    pub fps: Vec<u32>,
-}
-
-impl Resolution {
-    /// Resolution-only label for the UI; frame rate is chosen automatically (max) and is not
-    /// part of the selection.
-    pub fn label(&self) -> String {
-        format!("{}x{}", self.width, self.height)
-    }
-
-    /// The fps we request for this resolution (highest advertised rate).
-    pub fn preferred_fps(&self) -> u32 {
-        self.fps.iter().copied().max().unwrap_or(30)
-    }
 }
 
 /// Strip a leading `http://` / `https://` (case-insensitive), if present.
@@ -80,16 +52,10 @@ pub fn normalize_base(input: &str) -> String {
 }
 
 /// Build the `/v1/stream` URL for the given parameters.
-/// Stream URL for a resolution. The frame rate is left to the phone: it runs each resolution at
-/// whatever rate that resolution supports, so no `fps` parameter is sent.
-pub fn stream_url(base: &str, camera: &str, width: u32, height: u32) -> String {
-    format!(
-        "{}/v1/stream?camera={}&width={}&height={}",
-        base.trim_end_matches('/'),
-        camera,
-        width,
-        height
-    )
+/// Stream URL without parameters: the phone streams whatever camera/resolution its own settings
+/// select, at the frame rate that resolution supports.
+pub fn stream_url(base: &str) -> String {
+    format!("{}/v1/stream", base.trim_end_matches('/'))
 }
 
 /// If `url` already points at `/v1/stream`, return it unchanged (query

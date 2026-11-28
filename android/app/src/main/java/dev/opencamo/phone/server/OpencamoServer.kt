@@ -351,7 +351,10 @@ class OpencamoServer(
 
     private fun handleStream(socket: Socket, output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
-        val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+        // The phone owns the configuration: a client that asks for nothing follows whatever the
+        // app has selected (camera + resolution), so both sides cannot fight over it.
+        val activeCamera = streamController.activeCamera()
+        val cameraId = query[PARAM_CAMERA] ?: activeCamera?.id ?: DEFAULT_CAMERA_ID
         val camera = cameras.find { it.id == cameraId }
             ?: run {
                 sendError(output, 404, "unknown camera: $cameraId")
@@ -361,7 +364,17 @@ class OpencamoServer(
         val hasWidth = query.containsKey(PARAM_WIDTH)
         val hasHeight = query.containsKey(PARAM_HEIGHT)
         val size: Size = when {
-            !hasWidth && !hasHeight -> camera.largestSize
+            !hasWidth && !hasHeight -> {
+                val active = streamController.activeSize()
+                if (active != null &&
+                    (camera.size(active.width, active.height) != null ||
+                        camera.jpegSizes.any { it.width == active.width && it.height == active.height })
+                ) {
+                    active
+                } else {
+                    camera.largestSize
+                }
+            }
             hasWidth && hasHeight -> {
                 val width = query[PARAM_WIDTH]!!.toIntOrNull()
                 val height = query[PARAM_HEIGHT]!!.toIntOrNull()

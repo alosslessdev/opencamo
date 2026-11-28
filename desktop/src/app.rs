@@ -16,10 +16,9 @@ use crate::stream::{
     fetch_capabilities, ConnState, Frame, Sink, StreamCmd, StreamStatus, StreamStats,
 };
 
-/// Capabilities fetch results are delivered to the UI thread over this.
+/// Capabilities fetch results for the UI thread.
 type CapsReply = Result<Capabilities, String>;
 
-/// How often the preview texture may be re-uploaded (~30 fps).
 const AUTO_RECONNECT_LIMIT: u32 = 10;
 const AUTO_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -61,10 +60,6 @@ pub struct App {
     caps_error: Option<String>,
     fetching_caps: bool,
     connect_rx: Option<Receiver<CapsReply>>,
-
-    // Stream selection
-    sel_camera: usize,
-    sel_resolution: usize,
 
     // Stream plumbing
     stream_tx: Sender<StreamCmd>,
@@ -159,8 +154,6 @@ impl App {
             caps_error: None,
             fetching_caps: false,
             connect_rx: None,
-            sel_camera: 0,
-            sel_resolution: 0,
             stream_tx,
             stream_status,
             stream_stats,
@@ -239,51 +232,6 @@ impl App {
         self.fetching_caps = false;
         match reply {
             Ok(caps) => {
-                // Keep the current camera/resolution across refreshes; only the first connect
-                // picks a default (1280x720 when offered, else the largest size up to 1280 wide).
-                let previous_camera = self
-                    .caps
-                    .as_ref()
-                    .and_then(|c| c.cameras.get(self.sel_camera))
-                    .map(|c| c.id.clone());
-                let previous_size = self
-                    .caps
-                    .as_ref()
-                    .and_then(|c| c.cameras.get(self.sel_camera))
-                    .and_then(|c| c.resolutions.get(self.sel_resolution))
-                    .map(|r| (r.width, r.height));
-                self.sel_camera = previous_camera
-                    .and_then(|id| caps.cameras.iter().position(|c| c.id == id))
-                    .unwrap_or(0);
-                self.sel_resolution = previous_size
-                    .and_then(|(w, h)| {
-                        caps.cameras
-                            .get(self.sel_camera)
-                            .and_then(|c| {
-                                c.resolutions
-                                    .iter()
-                                    .position(|r| r.width == w && r.height == h)
-                            })
-                    })
-                    .unwrap_or_else(|| caps
-                    .cameras
-                    .first()
-                    .map(|cam| {
-                        let exact = cam
-                            .resolutions
-                            .iter()
-                            .position(|r| r.width == 1280 && r.height == 720);
-                        exact.unwrap_or_else(|| {
-                            cam.resolutions
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, r)| r.width <= 1280)
-                                .max_by_key(|(_, r)| r.width * r.height)
-                                .map(|(i, _)| i)
-                                .unwrap_or(0)
-                        })
-                    })
-                    .unwrap_or(0));
                 self.caps = Some(caps);
                 self.apply_selection();
             }
@@ -294,18 +242,15 @@ impl App {
         }
     }
 
-    /// (Re)request `/v1/stream` with the current camera/resolution selection.
+    /// Connect to the phone's stream. No camera/resolution parameters: the phone's own settings
+    /// decide what is streamed (and at which frame rate).
     fn apply_selection(&mut self) {
-        let Some(caps) = &self.caps else { return };
-        let Some(cam) = caps.cameras.get(self.sel_camera) else {
-            return;
-        };
-        let Some(res) = cam.resolutions.get(self.sel_resolution) else {
-            return;
-        };
         let base = protocol::normalize_base(&self.addr);
-        let url = protocol::stream_url(&base, &cam.id, res.width, res.height);
-        // The phone closes the old session when the configuration changes; that is not a failure.
+        if base.is_empty() {
+            return;
+        }
+        let url = protocol::stream_url(&base);
+        // The phone closes the old session when its configuration changes; that is not a failure.
         self.suppress_reconnect_until = Some(Instant::now() + Duration::from_secs(4));
         self.auto_retry_at = None;
         self.auto_retries = 0;
@@ -467,8 +412,13 @@ impl App {
             let clicked = ui
                 .add_enabled(!self.fetching_caps, egui::Button::new("Connect"))
                 .clicked();
+            let disconnect = ui.button("Disconnect").clicked();
             if clicked || enter {
+                self.auto_reconnect = true;
                 self.start_connect();
+            }
+            if disconnect {
+                self.disconnect();
             }
             if self.fetching_caps {
                 ui.spinner();
@@ -516,73 +466,6 @@ impl App {
                 }
             });
         }
-    }
-
-    fn ui_selection(&mut self, ui: &mut egui::Ui) {
-        let Some(caps) = self.caps.clone() else { return };
-
-        ui.horizontal(|ui| {
-            ui.label("Camera:");
-            let cam_labels: Vec<String> = caps
-                .cameras
-                .iter()
-                .map(|c| {
-                    if c.label.is_empty() {
-                        c.id.clone()
-                    } else {
-                        format!("{} ({})", c.label, c.id)
-                    }
-                })
-                .collect();
-            let mut changed = false;
-            egui::ComboBox::from_id_source("cameras")
-                .selected_text(
-                    cam_labels
-                        .get(self.sel_camera)
-                        .cloned()
-                        .unwrap_or_else(|| "—".into()),
-                )
-                .show_ui(ui, |ui| {
-                    for (i, label) in cam_labels.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut self.sel_camera, i, label)
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
-            if changed {
-                self.sel_resolution = 0;
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Resolution:");
-            let res_labels: Vec<String> = caps
-                .cameras
-                .get(self.sel_camera)
-                .map(|c| c.resolutions.iter().map(|r| r.label()).collect())
-                .unwrap_or_default();
-            egui::ComboBox::from_id_source("resolutions")
-                .selected_text(
-                    res_labels
-                        .get(self.sel_resolution)
-                        .cloned()
-                        .unwrap_or_else(|| "—".into()),
-                )
-                .show_ui(ui, |ui| {
-                    for (i, label) in res_labels.iter().enumerate() {
-                        ui.selectable_value(&mut self.sel_resolution, i, label);
-                    }
-                });
-            if ui.button("Apply").clicked() {
-                self.apply_selection();
-            }
-            if ui.button("Disconnect").clicked() {
-                self.disconnect();
-            }
-        });
     }
 
     fn ui_preview(&mut self, ui: &mut egui::Ui) {
@@ -708,7 +591,6 @@ impl eframe::App for App {
             ui.add_space(6.0);
             self.ui_connect(ui);
             ui.add_space(4.0);
-            self.ui_selection(ui);
             ui.add_space(6.0);
         });
 

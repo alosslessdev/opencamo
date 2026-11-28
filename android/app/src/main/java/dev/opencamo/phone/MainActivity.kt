@@ -170,8 +170,9 @@ class MainActivity : AppCompatActivity() {
         addressText.text = serverAddress()
         toggleButton.setOnClickListener { onToggleClicked() }
         settingsButton.setOnClickListener {
-            settingsPanel.visibility =
-                if (settingsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            val open = settingsPanel.visibility != View.VISIBLE
+            settingsPanel.visibility = if (open) View.VISIBLE else View.GONE
+            styleToggle(settingsButton, open)
         }
         lockOrientation.setOnCheckedChangeListener { _, checked ->
             requestedOrientation = if (checked) {
@@ -664,6 +665,7 @@ class MainActivity : AppCompatActivity() {
         focusLockButton.setText(if (locked) R.string.unlock_focus else R.string.lock_focus)
         styleToggle(autoFocusButton, active != null && !locked && !manualFocus)
         styleToggle(torchButton, active?.torchEnabled() == true)
+        styleToggle(settingsButton, settingsPanel.visibility == View.VISIBLE)
         val exposure = active?.exposureState()
         val manualExposure = exposure?.get("manual") == true
         val aeLocked = exposure?.get("lock") == true

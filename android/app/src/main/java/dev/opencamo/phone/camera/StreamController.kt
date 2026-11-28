@@ -250,6 +250,7 @@ class StreamController(
     fun configure(camera: CameraDescriptor, size: Size, fps: Int) {
         handler.post {
             if (released) return@post
+            val previous = current
             val config = ActiveConfig(
                 camera = camera,
                 size = size,
@@ -257,7 +258,23 @@ class StreamController(
                 rotation = computeRotation(camera),
                 epoch = epochCounter.incrementAndGet(),
             )
-            if (current?.key == config.key && session != null) return@post
+            if (previous?.key == config.key && session != null) return@post
+            // Keep the user's settings across a resolution/camera change on the same sensor.
+            if (previous != null && previous.camera.camera2Id == camera.camera2Id) {
+                config.zoom = previous.zoom
+                config.hdr = previous.hdr
+                config.torch = previous.torch
+                config.evIndex = previous.evIndex
+                config.aeLock = previous.aeLock
+                config.manualIso = previous.manualIso
+                config.manualShutterNs = previous.manualShutterNs
+                config.manualFocus = previous.manualFocus
+                config.focusRegion = previous.focusRegion
+                config.aeRegion = previous.aeRegion
+                config.lockPolicy = previous.lockPolicy
+                config.focusLocked = previous.focusLocked
+                config.meteringMode = previous.meteringMode
+            }
             current = config
             hub.clear()
             startSession(config)
