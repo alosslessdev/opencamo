@@ -37,7 +37,8 @@ Two ways, one of which needs no adb:
    phone's server is reachable there. The desktop's *Scan* now probes **every** local /24, so the
    phone shows up under *Found on network* — click it and connect.
    If the tether does not pass traffic (no DHCP lease, `ip neigh` stays `INCOMPLETE`, or the phone
-   reports `activeDataSubId: -1`), use the adb path below — it needs no tethering at all.
+   reports `activeDataSubId: -1`), use the adb path below — it needs no tethering at all. See
+   [../docs/usb-tethering.md](../docs/usb-tethering.md) for the layer-by-layer diagnosis.
 2. **adb port forward (fastest to set up, needs adb + USB debugging).** Press **USB (adb)** in the
    client (or run `opencamo-desktop --usb`): it picks the authorized device, runs
    `adb -s <serial> forward tcp:47777 tcp:47777`, checks the port and connects to

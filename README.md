@@ -56,7 +56,8 @@ Some ROMs only bring the RNDIS link up when mobile data is active, and the tethe
 subnet as the phone's tether interface, and the app shows the exact address to use. If the host
 never gets a lease or ARP fails both ways, the tether data path is not up on that ROM — use the
 adb forward below instead, which works over the same cable (verified on the Honor MTN-NX3:
-tethering's RNDIS answered no ARP, `adb forward` served the stream immediately).
+tethering's RNDIS answered no ARP, `adb forward` served the stream immediately). The full diagnosis
+and checklist is in [docs/usb-tethering.md](docs/usb-tethering.md).
 
 This works when Wi-Fi fails or is off entirely, including when the phone is on **mobile data**:
 tethering turns the USB cable into a network link, and the stream itself travels over that link

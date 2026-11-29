@@ -74,7 +74,7 @@ connection.
 The tether subnet depends on the ROM (`192.168.42.x`, `172.16.42.x`, `192.168.157.x`, …) — the
 address area lists the exact one, e.g. `http://192.168.157.101:47777  (USB)`, and the computer has
 to be on that subnet. If tethering never passes traffic (no DHCP lease / ARP fails), use
-`adb forward tcp:47777 tcp:47777` instead.
+`adb forward tcp:47777 tcp:47777` instead — see [../docs/usb-tethering.md](../docs/usb-tethering.md).
 
 ## Original USB note
 
