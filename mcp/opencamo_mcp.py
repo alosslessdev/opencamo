@@ -15,16 +15,91 @@ With the phone on USB, forward the port first and keep the default 127.0.0.1 URL
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import socket
+import subprocess
 import urllib.parse
 import urllib.request
 from typing import Any
 
 from mcp.server.mcpserver import Image, MCPServer
 
-BASE_URL = os.environ.get("OPENCAMO_URL", "http://127.0.0.1:47777").rstrip("/")
+DEFAULT_URL = "http://127.0.0.1:47777"
+DEFAULT_PORT = 47777
 TIMEOUT_S = float(os.environ.get("OPENCAMO_TIMEOUT", "20"))
+
+_BASE_URL: str | None = os.environ.get("OPENCAMO_URL", "").rstrip("/") or None
+
+
+def _local_subnets() -> list[str]:
+    """Every local /24 we hold an IPv4 address on, as "a.b.c" prefixes."""
+    prefixes: list[str] = []
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        out = ""
+    for line in out.splitlines():
+        for token in line.split():
+            if "/" in token and token.count(".") == 3:
+                addr = token.split("/")[0]
+                prefix = ".".join(addr.split(".")[:3])
+                if prefix not in prefixes:
+                    prefixes.append(prefix)
+    return prefixes
+
+
+def _probe(host: str, port: int = DEFAULT_PORT) -> dict | None:
+    """TCP connect + GET /v1/capabilities, confirmed by "app": "opencamo"."""
+    try:
+        with socket.create_connection((host, port), timeout=0.35):
+            pass
+    except OSError:
+        return None
+    url = f"http://{host}:{port}"
+    try:
+        with urllib.request.urlopen(url + "/v1/capabilities", timeout=3) as response:
+            caps = json.loads(response.read())
+    except Exception:
+        return None
+    if caps.get("app") != "opencamo":
+        return None
+    return {
+        "url": url,
+        "device": caps.get("device_name"),
+        "version": caps.get("version"),
+        "protocol": caps.get("protocol"),
+    }
+
+
+def discover(port: int = DEFAULT_PORT, timeout: float = 8.0) -> list[dict]:
+    """Find opencamo phones: loopback (adb forward) first, then every local /24."""
+    found: list[dict] = []
+    candidates = ["127.0.0.1"]
+    for prefix in _local_subnets():
+        candidates += [f"{prefix}.{i}" for i in range(1, 255)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=256) as pool:
+        futures = {pool.submit(_probe, host, port): host for host in candidates}
+        for future in concurrent.futures.as_completed(futures):
+            if timeout and future.result() is None:
+                continue
+            device = future.result()
+            if device and device["url"] not in [d["url"] for d in found]:
+                found.append(device)
+    return sorted(found, key=lambda d: (d["url"] != f"http://127.0.0.1:{port}", d["url"]))
+
+
+def _base_url() -> str:
+    """OPENCAMO_URL when set, otherwise the first phone discovery finds (cached)."""
+    global _BASE_URL
+    if _BASE_URL is None:
+        devices = discover()
+        _BASE_URL = devices[0]["url"] if devices else DEFAULT_URL
+    return _BASE_URL
 
 server = MCPServer(
     name="opencamo",
@@ -38,7 +113,7 @@ server = MCPServer(
 
 
 def _request(path: str, params: dict[str, Any] | None = None) -> tuple[bytes, str]:
-    url = BASE_URL + path
+    url = _base_url() + path
     if params:
         clean = {k: v for k, v in params.items() if v not in (None, "")}
         if clean:
@@ -51,6 +126,22 @@ def _json(path: str, params: dict[str, Any] | None = None) -> Any:
     body, _ = _request(path, params)
     return json.loads(body)
 
+
+@server.tool(
+    description=(
+        "Scan for opencamo phones (loopback adb forward, then every local /24 on port 47777, "
+        "confirmed via /v1/capabilities). Use this when OPENCAMO_URL is unknown or stale; "
+        "pass select_url to point the other tools at a specific phone."
+    )
+)
+def find_phones(select_url: str = "") -> dict:
+    global _BASE_URL
+    devices = discover()
+    if select_url:
+        _BASE_URL = select_url.rstrip("/")
+    elif devices:
+        _BASE_URL = devices[0]["url"]
+    return {"phones": devices, "active_url": _base_url()}
 
 @server.tool(description="List cameras, resolutions, measured fps, zoom/focus/HDR support.")
 def list_cameras() -> dict:
