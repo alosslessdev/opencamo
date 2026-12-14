@@ -80,10 +80,10 @@ Query parameters:
 
 | param     | required | default | notes |
 |-----------|----------|---------|-------|
-| `camera`  | no       | `back`  | camera `id` from capabilities |
-| `width`   | no       | largest supported | must be a supported size, else `400` |
+| `camera`  | no       | current `/v1/settings` | camera `id` from capabilities |
+| `width`   | no       | current `/v1/settings` | must be a supported size, else `400` |
 | `height`  | no       | paired with width | |
-| `fps`     | no       | 30      | clamped to a supported rate |
+| `fps`     | no       | current `/v1/settings` | clamped to a supported rate |
 
 Response: `200`, `Content-Type: multipart/x-mixed-replace; boundary=frame`
 
@@ -107,6 +107,41 @@ Content-Length: <n>\r\n
 - `path` is `yuv` for the normal live pipeline and `jpeg` for HAL-JPEG-only sizes.
 - Cameras not present in `cameraIdList` (some OEMs hide extra rear sensors) are still listed with
   `"hidden": true` when the HAL lets them be opened.
+- Sending any of `camera`/`width`/`height`/`fps` writes those settings (below) and re-opens the
+  stream; omitting them follows the current settings.
+
+### `GET /v1/settings`
+
+The camera/resolution/fps selection: the one piece of state every UI reads and writes — the
+phone's pickers, the desktop client's panel, and any other client. With no parameters it reads:
+
+```json
+{"ok":true,"seq":7,"camera":"back","width":1280,"height":720,"fps":30}
+```
+
+`seq` is a revision that advances by exactly one whenever a setting really changes.
+
+To write, repeat the request with any subset of `camera`, `width`, `height`, `fps`; omitted
+parameters keep their current value:
+
+```
+GET /v1/settings?camera=front&width=640&height=480
+```
+
+Rules:
+
+- **Last write wins, nobody owns it.** Whoever sends a setting last applies it, and the response
+  is the state every UI must then show. A write that matches the current state changes nothing
+  and does not advance `seq`, so two UIs that already agree can never fight over it — no side
+  ever has to echo back what it just received.
+- Clients poll this endpoint and re-read their controls **only** when `seq` is newer than the
+  last one they saw. Adopting a state must never trigger a write of its own.
+- `width`/`height` must be given together and must be one of the camera's sizes, else `400`.
+  Changing only `camera` keeps the current size when the new camera supports it and falls back to
+  its largest size otherwise. `fps` is clamped to the camera's supported rates. Unknown camera →
+  `400`.
+- Writing closes the active `/v1/stream` session (single active stream); clients reconnect and
+  receive the new configuration.
 
 ### `GET /v1/snapshot?camera&width&height&fps&grid&max`
 

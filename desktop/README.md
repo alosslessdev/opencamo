@@ -106,9 +106,12 @@ holds the device).
 
 3. Enter the phone address (`192.168.1.100` or `192.168.1.100:47777`) and
    press **Connect**. The client fetches `/v1/capabilities` and shows the
-   device name, camera and `WxH@fps` resolution dropdowns.
-4. Pick a camera/resolution and press **Apply** to re-request `/v1/stream`
-   with the new parameters. The preview updates at up to ~30 fps.
+   device name plus the **Camera** and **Resolution** pickers.
+4. Pick a camera or resolution and it applies immediately: the client writes
+   `/v1/settings`, and the phone answers with the state now in force. The same
+   pickers follow changes made on the phone's own screen — the last write from
+   either side wins and both end up showing it (see
+   [../PROTOCOL.md](../PROTOCOL.md)). The preview updates at up to ~30 fps.
 5. **Loopback output** (right panel): pick a `/dev/video*` device
    (populated by scanning `/dev/video*` and reading each card name via
    `VIDIOC_QUERYCAP`), press **Enable**. Frames are converted RGB→YUYV and

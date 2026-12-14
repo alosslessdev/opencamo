@@ -26,6 +26,19 @@ data class StreamConfig(
 }
 
 /**
+ * The shared camera/resolution/fps selection plus the revision [seq] that advances whenever it
+ * changes. This is exactly what `GET /v1/settings` returns and what every UI mirrors — the
+ * phone's pickers and the desktop client's panel (see PROTOCOL.md).
+ */
+data class Settings(
+    val seq: Long,
+    val cameraId: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+)
+
+/**
  * Minimal HTTP/1.1 server implementing the opencamo wire protocol:
  *
  *  - `GET /v1/capabilities` – cameras, exact resolutions, measured frame rates, zoom/focus support
@@ -34,18 +47,26 @@ data class StreamConfig(
  *  - `GET /v1/focus?x&y` – tap-to-focus at normalized coordinates of the streamed image
  *  - `GET /v1/focus/auto` – back to continuous auto focus
  *  - `GET /v1/zoom?ratio=` – sensor zoom / lens switch (e.g. 0.6 for the ultra-wide)
+ *  - `GET /v1/settings` – read or write the shared camera/resolution/fps selection
  *  - `GET /v1/stats` – active configuration, measured fps, clients
  *  - `GET /v1/ping` – `pong`
  *
  * Only one camera configuration is active at a time: a request with a new camera/width/height/fps
  * reconfigured the single camera session. Clients that request the same configuration share it;
  * every session writer reads only the latest frame (drop, never queue).
+ *
+ * Camera/resolution/fps live in one shared [Settings] record that every source writes through
+ * [applyConfig]: the phone's pickers, `GET /v1/settings` and a parameterised `/v1/stream` request.
+ * The last write wins and a write matching the active configuration is a no-op, so neither the
+ * phone nor the desktop can override the other — each side just adopts the resulting [Settings].
  */
 class OpencamoServer(
     private val port: Int,
     private val cameraRepository: CameraRepository,
     private val streamController: StreamController,
     private val deviceName: String,
+    /** Selection the phone's pickers already show; seeds the shared state before we accept. */
+    private val initialSettings: StreamConfig,
     private val onClientsChanged: (Int) -> Unit,
 ) {
     private val streamSessions = CopyOnWriteArrayList<StreamSession>()
@@ -53,7 +74,17 @@ class OpencamoServer(
     private val streamLock = Any()
 
     @Volatile
-    private var currentConfig: StreamConfig? = null
+    private var currentConfig: StreamConfig? = initialSettings
+
+    /** Shared settings and their revision; both are guarded by [streamLock]. */
+    private var settingsState = Settings(
+        seq = 0,
+        cameraId = initialSettings.camera.id,
+        width = initialSettings.size.width,
+        height = initialSettings.size.height,
+        fps = initialSettings.fps,
+    )
+    private var settingsSeq = 0L
 
     @Volatile
     private var running = false
@@ -96,20 +127,50 @@ class OpencamoServer(
 
     /** Applies a settings change made on the phone: restarts the camera and stream sessions. */
     fun reconfigure(camera: CameraDescriptor, size: Size, fps: Int) {
-        val requested = StreamConfig(camera, size, fps)
-        // Spurious UI refreshes must not kill a running stream.
-        if (currentConfig?.key == requested.key &&
-            streamController.activeCamera()?.camera2Id == camera.camera2Id
-        ) {
-            return
-        }
-        synchronized(streamLock) {
-            closeAllStreamSessions()
-            currentConfig = StreamConfig(camera, size, fps)
-        }
-        streamController.configure(camera, size, fps)
-        onClientsChanged(0)
+        val (_, changed) = applyConfig(StreamConfig(camera, size, fps))
+        if (changed) onClientsChanged(0)
     }
+
+    /** The shared settings and their revision; `seq` moves only when a setting really changes. */
+    fun settings(): Settings = synchronized(streamLock) { settingsState }
+
+    /**
+     * The single apply path for camera/size/fps, whichever source asks: the phone's pickers,
+     * `GET /v1/settings` or a parameterised stream request.
+     *
+     * Last write wins, and a write that matches the active configuration changes nothing and
+     * leaves the revision alone — so two UIs that already agree cannot fight, and neither side
+     * ever has to echo a state back to the other.
+     *
+     * @return the resulting settings and whether the camera was reconfigured.
+     */
+    private fun applyConfig(config: StreamConfig): Pair<Settings, Boolean> =
+        synchronized(streamLock) {
+            // "Nothing to do" means the camera is *actually* running this configuration, not
+            // merely that we asked for it last: an arming call (snapshot, torch, focus) may have
+            // moved the camera on since, and the settings must then be re-applied.
+            if (currentConfig?.key == config.key &&
+                streamController.activeCamera()?.camera2Id == config.camera.camera2Id &&
+                streamController.activeSize() == config.size &&
+                streamController.activeFps() == config.fps
+            ) {
+                settingsState to false
+            } else {
+                // Changing camera/width/height/fps closes the old stream (single active stream).
+                closeAllStreamSessions()
+                currentConfig = config
+                settingsSeq += 1
+                settingsState = Settings(
+                    seq = settingsSeq,
+                    cameraId = config.camera.id,
+                    width = config.size.width,
+                    height = config.size.height,
+                    fps = config.fps,
+                )
+                streamController.configure(config.camera, config.size, config.fps)
+                settingsState to true
+            }
+        }
 
     fun clientCount(): Int = streamSessions.size
 
@@ -164,7 +225,7 @@ class OpencamoServer(
                 PATH_CAPABILITIES -> sendJson(output, STATUS_OK, buildCapabilities())
                 PATH_PING -> sendPong(output)
                 PATH_STREAM -> handleStream(socket, output, parseQuery(query))
-                PATH_CONFIG -> handleConfig(output, parseQuery(query))
+                PATH_SETTINGS -> handleSettings(output, parseQuery(query))
                 PATH_SNAPSHOT -> handleSnapshot(output, parseQuery(query))
                 PATH_FOCUS -> handleFocus(output, parseQuery(query))
                 PATH_FOCUS_AUTO -> handleFocusAuto(output, parseQuery(query))
@@ -312,7 +373,7 @@ class OpencamoServer(
                     )
                     .put("distance", streamController.manualFocus() ?: JSONObject.NULL),
             )
-        // The camera may be armed by /v1/config or a snapshot, not only by a stream client.
+        // The camera may be armed by a snapshot or a focus/exposure call, not only by a stream.
         val camera = streamController.activeCamera()
         val size = streamController.activeSize()
         if (camera != null && size != null) {
@@ -333,13 +394,17 @@ class OpencamoServer(
 
     // ------------------------------------------------------------------------------- streaming
 
+    /** Exact-size lookup across a camera's live and HAL-JPEG sizes. */
+    private fun sizeOrNull(camera: CameraDescriptor, width: Int, height: Int): Size? =
+        camera.size(width, height)
+            ?: camera.jpegSizes.firstOrNull { it.width == width && it.height == height }
+
     /** Resolves `width`/`height` against the camera's live sizes and its JPEG-only sizes. */
     private fun requestedSize(camera: CameraDescriptor, query: Map<String, String>): Size? {
         val width = query[PARAM_WIDTH]?.toIntOrNull()
         val height = query[PARAM_HEIGHT]?.toIntOrNull()
         if (width == null || height == null) return null
-        return camera.size(width, height)
-            ?: camera.jpegSizes.firstOrNull { it.width == width && it.height == height }
+        return sizeOrNull(camera, width, height)
     }
 
     private fun requestedFps(camera: CameraDescriptor, query: Map<String, String>): Int =
@@ -351,10 +416,10 @@ class OpencamoServer(
 
     private fun handleStream(socket: Socket, output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
-        // The phone owns the configuration: a client that asks for nothing follows whatever the
-        // app has selected (camera + resolution), so both sides cannot fight over it.
-        val activeCamera = streamController.activeCamera()
-        val cameraId = query[PARAM_CAMERA] ?: activeCamera?.id ?: DEFAULT_CAMERA_ID
+        // A request that asks for nothing follows the shared settings, so a client can neither
+        // override the phone's selection nor drift away from it.
+        val settings = settings()
+        val cameraId = query[PARAM_CAMERA] ?: settings.cameraId
         val camera = cameras.find { it.id == cameraId }
             ?: run {
                 sendError(output, 404, "unknown camera: $cameraId")
@@ -364,17 +429,12 @@ class OpencamoServer(
         val hasWidth = query.containsKey(PARAM_WIDTH)
         val hasHeight = query.containsKey(PARAM_HEIGHT)
         val size: Size = when {
-            !hasWidth && !hasHeight -> {
-                val active = streamController.activeSize()
-                if (active != null &&
-                    (camera.size(active.width, active.height) != null ||
-                        camera.jpegSizes.any { it.width == active.width && it.height == active.height })
-                ) {
-                    active
+            !hasWidth && !hasHeight ->
+                (if (camera.id == settings.cameraId) {
+                    sizeOrNull(camera, settings.width, settings.height)
                 } else {
-                    camera.largestSize
-                }
-            }
+                    null
+                }) ?: camera.largestSize
             hasWidth && hasHeight -> {
                 val width = query[PARAM_WIDTH]!!.toIntOrNull()
                 val height = query[PARAM_HEIGHT]!!.toIntOrNull()
@@ -398,18 +458,14 @@ class OpencamoServer(
                 sendError(output, 400, "fps must be an integer")
                 return
             }
-        } ?: defaultFps(camera)
+        } ?: settings.fps
         val fps = camera.clampFps(requestedFps)
 
         val config = StreamConfig(camera, size, fps)
+        // A request carrying parameters is a settings write (last write wins); one that carries
+        // none follows the settings already in force.
         val session = synchronized(streamLock) {
-            val active = currentConfig
-            if (active == null || active.key != config.key) {
-                // Changing camera/width/height/fps closes the old stream (single active stream).
-                closeAllStreamSessions()
-                currentConfig = config
-                streamController.configure(camera, size, fps)
-            }
+            applyConfig(config)
             val newSession = StreamSession(socket, config, Thread.currentThread())
             streamSessions.add(newSession)
             newSession
@@ -471,35 +527,77 @@ class OpencamoServer(
 
     // -------------------------------------------------------------------------- snapshot & focus
 
-    /** Applies camera/resolution/fps without streaming, so clients (and LLM agents) can pre-arm. */
-    private fun handleConfig(output: OutputStream, query: Map<String, String>) {
-        if (clientCount() > 0) {
-            sendError(output, 409, "a stream client owns the camera; disconnect it first")
+    /**
+     * `GET /v1/settings`: reads the shared selection, or writes any subset of it. Omitted
+     * parameters keep their current value and the answer is always the state now in force, which
+     * is what the caller's UI has to show (PROTOCOL.md).
+     */
+    private fun handleSettings(output: OutputStream, query: Map<String, String>) {
+        if (query.isEmpty()) {
+            sendJson(output, STATUS_OK, settingsJson(settings()))
             return
         }
+        val current = settings()
         val cameras = cameraRepository.query()
-        val cameraId = query[PARAM_CAMERA] ?: DEFAULT_CAMERA_ID
+        val cameraId = query[PARAM_CAMERA] ?: current.cameraId
         val camera = cameras.find { it.id == cameraId }
             ?: run {
-                sendError(output, 404, "unknown camera: $cameraId")
+                sendError(output, 400, "unknown camera: $cameraId")
                 return
             }
-        val size = requestedSize(camera, query) ?: camera.largestSize
-        val fps = requestedFps(camera, query)
-        streamController.configure(camera, size, fps)
-        sendJson(
-            output,
-            STATUS_OK,
-            JSONObject()
-                .put("ok", true)
-                .put("camera", camera.id)
-                .put("width", size.width)
-                .put("height", size.height)
-                .put("fps", fps)
-                .put("epoch", streamController.currentEpoch())
-                .toString(),
-        )
+
+        val width = query[PARAM_WIDTH]?.let { raw ->
+            raw.toIntOrNull() ?: run {
+                sendError(output, 400, "width must be an integer")
+                return
+            }
+        }
+        val height = query[PARAM_HEIGHT]?.let { raw ->
+            raw.toIntOrNull() ?: run {
+                sendError(output, 400, "height must be an integer")
+                return
+            }
+        }
+        if ((width == null) != (height == null)) {
+            sendError(output, 400, "width and height must be specified together")
+            return
+        }
+        val size: Size = if (width != null && height != null) {
+            sizeOrNull(camera, width, height) ?: run {
+                sendError(output, 400, "unsupported resolution: ${width}x${height}")
+                return
+            }
+        } else {
+            // Keep the current size when the new camera has it, else start at its largest.
+            (if (camera.id == current.cameraId) {
+                sizeOrNull(camera, current.width, current.height)
+            } else {
+                null
+            }) ?: camera.largestSize
+        }
+        val fps = when (val raw = query[PARAM_FPS]) {
+            null -> camera.clampFps(current.fps)
+            else -> camera.clampFps(
+                raw.toIntOrNull() ?: run {
+                    sendError(output, 400, "fps must be an integer")
+                    return
+                },
+            )
+        }
+
+        val (state, changed) = applyConfig(StreamConfig(camera, size, fps))
+        if (changed) onClientsChanged(0)
+        sendJson(output, STATUS_OK, settingsJson(state))
     }
+
+    private fun settingsJson(state: Settings): String = JSONObject()
+        .put("ok", true)
+        .put("seq", state.seq)
+        .put("camera", state.cameraId)
+        .put("width", state.width)
+        .put("height", state.height)
+        .put("fps", state.fps)
+        .toString()
 
     private fun handleSnapshot(output: OutputStream, query: Map<String, String>) {
         val cameras = cameraRepository.query()
@@ -515,8 +613,22 @@ class OpencamoServer(
         val needsConfigure =
             clientCount() == 0 || streamController.activeCamera()?.camera2Id != camera.camera2Id
         if (needsConfigure) {
-            val size = requestedSize(camera, query) ?: camera.largestSize
-            streamController.configure(camera, size, requestedFps(camera, query))
+            // No size asked for: shoot at the shared settings rather than the largest size, so a
+            // snapshot cannot move the selection both UIs are showing.
+            val settings = settings()
+            val size = requestedSize(camera, query)
+                ?: (if (camera.id == settings.cameraId) {
+                    sizeOrNull(camera, settings.width, settings.height)
+                } else {
+                    null
+                })
+                ?: camera.largestSize
+            val fps = if (query.containsKey(PARAM_FPS)) {
+                requestedFps(camera, query)
+            } else {
+                camera.clampFps(settings.fps)
+            }
+            applyConfig(StreamConfig(camera, size, fps))
         }
 
         val frame = streamController.hub
@@ -961,7 +1073,7 @@ class OpencamoServer(
         private const val PATH_CAPABILITIES = "/v1/capabilities"
         private const val PATH_STREAM = "/v1/stream"
         private const val PATH_SNAPSHOT = "/v1/snapshot"
-        private const val PATH_CONFIG = "/v1/config"
+        private const val PATH_SETTINGS = "/v1/settings"
         private const val PATH_FOCUS = "/v1/focus"
         private const val PATH_FOCUS_AUTO = "/v1/focus/auto"
         private const val PATH_ZOOM = "/v1/zoom"

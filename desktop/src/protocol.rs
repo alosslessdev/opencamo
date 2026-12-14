@@ -11,6 +11,53 @@ pub struct Capabilities {
     pub app: String,
     pub version: String,
     pub device_name: String,
+    pub cameras: Vec<Camera>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Camera {
+    pub id: String,
+    pub label: String,
+    pub resolutions: Vec<Resolution>,
+}
+
+/// One size a camera can stream. The phone also advertises the frame rates it supports; this
+/// client never asks for one (the phone runs each size at its own rate), so it is not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Resolution {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Resolution {
+    /// Resolution-only label for the UI; the phone picks the frame rate itself.
+    pub fn label(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+}
+
+/// The phone's camera/resolution/fps selection plus the revision it changes with.
+///
+/// Read from `GET /v1/settings`; also the answer to a write. `seq` advances only when a setting
+/// really changes, which is what lets both UIs tell "someone moved the selection" from "nothing
+/// happened" without either of them echoing state back (see PROTOCOL.md).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Settings {
+    pub seq: u64,
+    pub camera: String,
+    pub width: u32,
+    pub height: u32,
+    // The phone also reports `fps`; this client has no frame-rate control, so it neither reads
+    // nor writes it and the phone keeps whatever rate it already runs.
+}
+
+/// What the desktop asks the phone to apply: camera and size, always sent together so the write
+/// is self-contained. Frame rate is deliberately absent (see [Settings]).
+#[derive(Debug, Clone)]
+pub struct SettingsWrite {
+    pub camera: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Strip a leading `http://` / `https://` (case-insensitive), if present.
@@ -56,6 +103,22 @@ pub fn normalize_base(input: &str) -> String {
 /// select, at the frame rate that resolution supports.
 pub fn stream_url(base: &str) -> String {
     format!("{}/v1/stream", base.trim_end_matches('/'))
+}
+
+/// Bare `/v1/settings` URL (reads the current selection).
+pub fn settings_url(base: &str) -> String {
+    format!("{}/v1/settings", base.trim_end_matches('/'))
+}
+
+/// `/v1/settings` URL carrying one write.
+pub fn settings_write_url(base: &str, write: &SettingsWrite) -> String {
+    format!(
+        "{}?camera={}&width={}&height={}",
+        settings_url(base),
+        write.camera,
+        write.width,
+        write.height
+    )
 }
 
 /// If `url` already points at `/v1/stream`, return it unchanged (query

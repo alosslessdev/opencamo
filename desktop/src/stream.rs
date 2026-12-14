@@ -142,6 +142,9 @@ pub fn fetch_capabilities(base: &str) -> anyhow::Result<Capabilities> {
             caps.protocol
         );
     }
+    if caps.cameras.is_empty() {
+        bail!("phone reported no cameras");
+    }
     Ok(caps)
 }
 

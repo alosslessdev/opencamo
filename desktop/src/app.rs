@@ -11,7 +11,8 @@ use parking_lot::Mutex;
 
 use crate::discovery::{self, Phone};
 use crate::loopback::{self, DeviceInfo, LoopCmd, LoopStatus, NO_DEVICES_HINT};
-use crate::protocol::{self, Capabilities};
+use crate::protocol::{self, Camera, Capabilities, Settings, SettingsWrite};
+use crate::settings::{self, Reply};
 use crate::stream::{
     fetch_capabilities, ConnState, Frame, Sink, StreamCmd, StreamStatus, StreamStats,
 };
@@ -60,6 +61,17 @@ pub struct App {
     caps_error: Option<String>,
     fetching_caps: bool,
     connect_rx: Option<Receiver<CapsReply>>,
+
+    // Settings sync with the phone: last write wins, both UIs follow `seq`
+    settings_rx: Option<Receiver<Reply>>,
+    settings_writes: Option<Sender<SettingsWrite>>,
+    settings_error: Option<String>,
+    /// True once the phone has answered a read, so a later failed read is a blip, not a fault.
+    settings_read_ok: bool,
+    sel_camera: usize,
+    sel_resolution: usize,
+    /// Revision currently on screen; None until the first read after a (re)connect.
+    known_seq: Option<u64>,
 
     // Stream plumbing
     stream_tx: Sender<StreamCmd>,
@@ -154,6 +166,13 @@ impl App {
             caps_error: None,
             fetching_caps: false,
             connect_rx: None,
+            settings_rx: None,
+            settings_writes: None,
+            settings_error: None,
+            settings_read_ok: false,
+            sel_camera: 0,
+            sel_resolution: 0,
+            known_seq: None,
             stream_tx,
             stream_status,
             stream_stats,
@@ -233,6 +252,7 @@ impl App {
         match reply {
             Ok(caps) => {
                 self.caps = Some(caps);
+                self.start_sync();
                 self.apply_selection();
             }
             Err(e) => {
@@ -240,6 +260,148 @@ impl App {
                 self.caps = None;
             }
         }
+    }
+
+    // ----------------------------------------------------------- settings sync
+
+    /// Starts syncing settings with the phone at the current address, replacing any previous
+    /// sync: dropping the old receiver and sender is what ends the old thread.
+    fn start_sync(&mut self) {
+        self.stop_sync();
+        self.known_seq = None;
+
+        let base = protocol::normalize_base(&self.addr);
+        if base.is_empty() {
+            return;
+        }
+        let (reply_tx, reply_rx) = crossbeam_channel::unbounded::<Reply>();
+        let (write_tx, write_rx) = crossbeam_channel::unbounded::<SettingsWrite>();
+        self.settings_rx = Some(reply_rx);
+        self.settings_writes = Some(write_tx);
+        std::thread::Builder::new()
+            .name("opencamo-settings".into())
+            .spawn(move || settings::run(base, reply_tx, write_rx))
+            .expect("failed to spawn settings thread");
+    }
+
+    /// Ends the settings sync (on Disconnect, or right before a new one starts).
+    fn stop_sync(&mut self) {
+        self.settings_rx = None;
+        self.settings_writes = None;
+        self.settings_error = None;
+        self.settings_read_ok = false;
+    }
+
+    /// Drains everything the sync thread reported since the previous frame.
+    fn poll_settings(&mut self) {
+        // Taken out of `self` so the loop below is free to mutate it.
+        let Some(replies) = self.settings_rx.take() else {
+            return;
+        };
+        while let Ok(reply) = replies.try_recv() {
+            match reply {
+                Reply::State(settings) => {
+                    // The first success after a failed read ends that streak; a rejected write
+                    // keeps its message until the user tries again.
+                    if !self.settings_read_ok {
+                        self.settings_read_ok = true;
+                        self.settings_error = None;
+                    }
+                    self.adopt_settings(settings);
+                }
+                Reply::Rejected(message) => {
+                    self.settings_error = Some(message);
+                    // Nothing was applied: re-read the phone and put the panel back on its state.
+                    self.known_seq = None;
+                }
+                Reply::Unreadable(message) => {
+                    if !self.settings_read_ok {
+                        self.settings_error = Some(message);
+                    }
+                }
+            }
+        }
+        self.settings_rx = Some(replies);
+    }
+
+    /// Shows a state the phone reports. Only a revision newer than the one on screen moves the
+    /// controls, and moving them never writes back — that is the whole no-override rule.
+    fn adopt_settings(&mut self, settings: Settings) {
+        if let Some(known) = self.known_seq {
+            if settings.seq <= known {
+                return;
+            }
+        }
+        // Anything we cannot map onto the capability list is left alone and retried on the next
+        // tick, rather than recorded as seen and lost.
+        let Some(caps) = &self.caps else { return };
+        let Some(camera) = caps.cameras.iter().position(|c| c.id == settings.camera) else {
+            return;
+        };
+        let Some(resolution) = caps.cameras[camera]
+            .resolutions
+            .iter()
+            .position(|r| r.width == settings.width && r.height == settings.height)
+        else {
+            return;
+        };
+
+        self.sel_camera = camera;
+        self.sel_resolution = resolution;
+        self.known_seq = Some(settings.seq);
+    }
+
+    /// Sends the panel's current selection to the phone. The phone applies it (last write wins)
+    /// and answers with the state both UIs must then show.
+    fn push_settings(&mut self) {
+        let Some(caps) = self.caps.clone() else {
+            return;
+        };
+        let Some(camera) = caps.cameras.get(self.sel_camera) else {
+            return;
+        };
+        let Some(resolution) = camera.resolutions.get(self.sel_resolution) else {
+            return;
+        };
+        let Some(writes) = self.settings_writes.clone() else {
+            return;
+        };
+
+        self.settings_error = None;
+        let _ = writes.send(SettingsWrite {
+            camera: camera.id.clone(),
+            width: resolution.width,
+            height: resolution.height,
+        });
+    }
+
+    /// Resolution to select for `camera`: the previous size when it offers it, else 1280x720,
+    /// else the largest size up to 1280 wide, else the first one.
+    fn resolution_for(camera: &Camera, previous: Option<(u32, u32)>) -> usize {
+        if let Some((width, height)) = previous {
+            if let Some(i) = camera
+                .resolutions
+                .iter()
+                .position(|r| r.width == width && r.height == height)
+            {
+                return i;
+            }
+        }
+        if let Some(i) = camera
+            .resolutions
+            .iter()
+            .position(|r| r.width == 1280 && r.height == 720)
+        {
+            return i;
+        }
+        camera
+            .resolutions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.width <= 1280)
+            .max_by_key(|(_, r)| r.width * r.height)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
     }
 
     /// Connect to the phone's stream. No camera/resolution parameters: the phone's own settings
@@ -260,6 +422,7 @@ impl App {
     fn disconnect(&mut self) {
         self.auto_reconnect = false;
         self.auto_retry_at = None;
+        self.stop_sync();
         crate::usb::remove_forward();
         let _ = self.stream_tx.send(StreamCmd::Disconnect);
     }
@@ -483,6 +646,107 @@ impl App {
         }
     }
 
+    /// The desktop's half of the shared settings: same state as the phone's pickers, written
+    /// only when the user actually moves a control here.
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let Some(caps) = self.caps.clone() else {
+            ui.weak("Connect to a phone to change its camera settings.");
+            return;
+        };
+        if caps.cameras.is_empty() {
+            ui.colored_label(egui::Color32::LIGHT_RED, "phone reported no cameras");
+            return;
+        }
+        if self.settings_writes.is_none() {
+            ui.weak("Disconnected — reconnect to change the camera settings.");
+            return;
+        }
+
+        let previous_size = caps
+            .cameras
+            .get(self.sel_camera)
+            .and_then(|c| c.resolutions.get(self.sel_resolution))
+            .map(|r| (r.width, r.height));
+
+        let cam_labels: Vec<String> = caps
+            .cameras
+            .iter()
+            .map(|c| {
+                if c.label.is_empty() {
+                    c.id.clone()
+                } else {
+                    format!("{} ({})", c.label, c.id)
+                }
+            })
+            .collect();
+
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Camera:");
+            egui::ComboBox::from_id_source("cameras")
+                .selected_text(
+                    cam_labels
+                        .get(self.sel_camera)
+                        .cloned()
+                        .unwrap_or_else(|| "—".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for (i, label) in cam_labels.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.sel_camera, i, label)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        if changed {
+            // A different camera needs a size it actually offers; keep the old one when it has it.
+            self.sel_resolution = caps
+                .cameras
+                .get(self.sel_camera)
+                .map(|c| Self::resolution_for(c, previous_size))
+                .unwrap_or(0);
+        }
+
+        let res_labels: Vec<String> = caps
+            .cameras
+            .get(self.sel_camera)
+            .map(|c| c.resolutions.iter().map(|r| r.label()).collect())
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            ui.label("Resolution:");
+            egui::ComboBox::from_id_source("resolutions")
+                .selected_text(
+                    res_labels
+                        .get(self.sel_resolution)
+                        .cloned()
+                        .unwrap_or_else(|| "—".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for (i, label) in res_labels.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.sel_resolution, i, label)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        if changed {
+            self.push_settings();
+        }
+
+        if let Some(error) = self.settings_error.clone() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+
     fn ui_preview(&mut self, ui: &mut egui::Ui) {
         match &self.texture {
             None => {
@@ -598,6 +862,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_caps();
+        self.poll_settings();
         self.poll_discovery();
         self.poll_frames(ctx);
         self.maybe_auto_reconnect();
@@ -606,6 +871,7 @@ impl eframe::App for App {
             ui.add_space(6.0);
             self.ui_connect(ui);
             ui.add_space(4.0);
+            self.ui_settings(ui);
             ui.add_space(6.0);
         });
 

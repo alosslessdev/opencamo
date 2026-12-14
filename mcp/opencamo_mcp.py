@@ -252,10 +252,15 @@ def focus_position(percent: float, camera: str = "back") -> dict:
     return _json("/v1/focus", {"distance": diopters})
 
 
-@server.tool(description="Select camera/resolution/fps without streaming (pre-arm the sensor).")
+@server.tool(
+    description=(
+        "Select camera/resolution/fps. This is the shared setting the phone's screen and the "
+        "desktop client both show: the last write wins and the answer is the state now in force."
+    )
+)
 def select_camera(camera: str = "back", width: int = 0, height: int = 0, fps: int = 0) -> dict:
     return _json(
-        "/v1/config",
+        "/v1/settings",
         {
             "camera": camera,
             "width": width or None,

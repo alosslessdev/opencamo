@@ -7,6 +7,7 @@ from the camera, implementing the wire protocol defined in
 - Kotlin, min SDK 26, target SDK 34, Camera2 (no CameraX)
 - Package: `dev.opencamo.phone`
 - Endpoints: `GET /v1/capabilities`, `GET /v1/stream?camera&width&height&fps`,
+  `GET /v1/settings` (the camera/resolution selection shared with the desktop),
   `GET /v1/snapshot?grid=1`, `GET /v1/focus?x&y` / `?distance=`, `GET /v1/focus/auto`,
   `GET /v1/zoom?ratio=`, `GET /v1/hdr?on=`, `GET /v1/stats`,
   `GET /v1/ping`

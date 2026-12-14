@@ -5,6 +5,7 @@ mod discovery;
 mod loopback;
 mod protocol;
 mod selftest;
+mod settings;
 mod stream;
 mod usb;
 

@@ -36,6 +36,7 @@ import dev.opencamo.phone.camera.MeteringMode
 import dev.opencamo.phone.camera.StreamController
 import dev.opencamo.phone.server.MdnsAdvertiser
 import dev.opencamo.phone.server.OpencamoServer
+import dev.opencamo.phone.server.StreamConfig
 import dev.opencamo.phone.ui.PreviewLayout
 import dev.opencamo.phone.ui.FocusRingView
 import java.io.IOException
@@ -86,6 +87,8 @@ class MainActivity : AppCompatActivity() {
     private var cameras: List<CameraDescriptor> = emptyList()
     private var resolutions: List<ResolutionChoice> = emptyList()
     private var bindingUi = false
+    /** Last settings revision mirrored into the pickers; 0 matches a freshly created server. */
+    private var settingsSeq = 0L
     private var lastDisplayRotation = -1
     private var previewBufferSize: Size? = null
     private var server: OpencamoServer? = null
@@ -562,6 +565,9 @@ class MainActivity : AppCompatActivity() {
             cameraRepository = repository,
             streamController = newController,
             deviceName = Build.MODEL,
+            // Seed the shared settings with what the pickers already show, so the first
+            // /v1/settings read agrees with this screen instead of overriding it.
+            initialSettings = StreamConfig(camera, choice.size, fps),
             onClientsChanged = { runOnUiThread { updateStatus() } },
         )
         try {
@@ -618,6 +624,8 @@ class MainActivity : AppCompatActivity() {
         mdns.stop()
         server?.stop()
         server = null
+        // The next server starts a fresh settings revision from the pickers.
+        settingsSeq = 0L
         controller?.release()
         controller = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -672,12 +680,59 @@ class MainActivity : AppCompatActivity() {
         styleToggle(exposureAutoButton, active != null && !manualExposure && !aeLocked)
     }
 
+    /**
+     * Mirrors the shared settings into the pickers when another source (the desktop client)
+     * changed them, so both screens always show the same state.
+     *
+     * A state is adopted only when its revision is newer than the one already shown, and
+     * adopting never writes back — that is what keeps the two UIs from overriding each other.
+     * Every setter here runs inside a single `bindingUi` scope, so the picker listeners cannot
+     * re-enter `applyLiveConfig()` and echo the very settings we just received.
+     */
+    private fun syncPickersToSettings() {
+        val state = server?.settings() ?: return
+        if (state.seq == settingsSeq) return
+
+        val cameraIndex = cameras.indexOfFirst { it.id == state.cameraId }
+        if (cameraIndex < 0) return // camera list not loaded yet; the next tick retries
+        val camera = cameras[cameraIndex]
+        val cameraChanged = cameraSpinner.selectedItemPosition != cameraIndex
+        // The resolution list only ever changes with the camera.
+        val list = if (cameraChanged) {
+            camera.sizes.map { ResolutionChoice(it, jpegOnly = false) } +
+                camera.jpegSizes.map { ResolutionChoice(it, jpegOnly = true) }
+        } else {
+            resolutions
+        }
+        val sizeIndex = list.indexOfFirst {
+            it.size.width == state.width && it.size.height == state.height
+        }
+        // The revision is only recorded once the state is really on screen, so a half-ready
+        // picker retries instead of silently keeping a selection the phone does not have.
+        if (sizeIndex < 0) return
+
+        bindingUi = true
+        if (cameraChanged) {
+            cameraSpinner.setSelection(cameraIndex)
+            resolutions = list
+            resolutionSpinner.adapter = spinnerAdapter(list.map { it.label })
+        }
+        if (resolutionSpinner.selectedItemPosition != sizeIndex) {
+            resolutionSpinner.setSelection(sizeIndex)
+        }
+        bindingUi = false
+        settingsSeq = state.seq
+
+        updatePreviewAspect(camera, resolutions.getOrNull(resolutionSpinner.selectedItemPosition)?.size)
+    }
+
     private fun updateStatus() {
         val activeServer = server
         if (activeServer == null) {
             statusText.text = "opencamo $buildLabel\n" + getString(R.string.status_stopped)
             return
         }
+        syncPickersToSettings()
         val active = controller
         val camera = active?.activeCamera()
         val size = active?.activeSize()

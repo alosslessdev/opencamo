@@ -7,7 +7,7 @@ over Wi-Fi **or** USB.
 ┌──────────────────┐  HTTP/MJPEG over Wi-Fi, USB tethering or adb forward
 │ Android app      │ ──────────────────────────────────────────────┐
 │ Camera2 + mDNS + │  /v1/capabilities  /v1/stream (multipart)     │
-│ MJPEG server     │  /v1/snapshot /v1/focus /v1/exposure …        ▼
+│ MJPEG server      │  /v1/settings /v1/snapshot /v1/focus …        ▼
 └──────────────────┘                              ┌────────────────────────┐
                                                   │ desktop app (Rust)     │
                                                   │ - egui preview         │
@@ -25,7 +25,7 @@ over Wi-Fi **or** USB.
 | dir         | what |
 |-------------|------|
 | `android/`  | Kotlin app: Camera2 capture → MJPEG HTTP server on the phone (port 47777), mDNS advertisement, torch/focus/exposure control |
-| `desktop/`  | Rust/egui app: connects to the phone, previews the stream, feeds a v4l2loopback `/dev/videoN` device |
+| `desktop/`  | Rust/egui app: connects to the phone, previews the stream, shares the camera/resolution settings with the phone (last write wins), feeds a v4l2loopback `/dev/videoN` device |
 | `mcp/`      | MCP server: snapshots with a coordinate grid, focus (tap or distance), zoom, HDR |
 | `tools/`    | `mock_phone.py` — phone simulator for testing the desktop app without a phone |
 | `packaging/appimage` | recipe that builds `dist/opencamo-desktop-x86_64.AppImage` |
